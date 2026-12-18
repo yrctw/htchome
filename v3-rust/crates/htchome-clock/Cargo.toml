@@ -1,0 +1,44 @@
+[package]
+name = "htchome-clock"
+description = "HTC Home clock widget（Rust + GPUI 重寫）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "htchome-clock"
+path = "src/main.rs"
+
+[dependencies]
+htchome-core.workspace = true
+htchome-ui.workspace = true
+gpui.workspace = true
+# test-support：啟用 GPUI render_to_image（HTCHOME_CAPTURE_PNG
+# 驗證用擷取主視窗實際畫面，拍樣式預覽圖）。
+gpui_platform = { workspace = true, features = ["test-support"] }
+chrono.workspace = true
+serde_json.workspace = true
+# GPUI 本身沒有文字輸入框；地點搜尋與時鐘名稱需要繁中 IME。
+# gpui-kit 1.0.0 的 gpui-base Input 已在 ssh-key-manager spike 驗證
+# （繁中 IME、masked），且 gpui-pre 後端即官方 GPUI 0.3.0，與本專案 pin 相容。
+# default-features = false 只取 base Input，不引入 styled component 層與預設圖示。
+gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre"] }
+# 指針圖預旋轉（GPUI img 不支援旋轉，見 styles::rotated_hand_image）。
+image = { version = "0.25", default-features = false, features = ["png"] }
+smallvec = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform = { workspace = true, features = ["runtime_shaders", "font-kit"] }
+# macOS 專屬視窗行為（置頂/Pin 層級、透明度、menu bar status item、Dock 圖示）：
+# GPUI 沒有對應 API，透過 raw-window-handle 取得 NSView 後以 objc2 操作 NSWindow。
+# 版本與 gpui_platform_macos 0.3.0 依賴樹相同，不新增編譯單位。
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
+raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# Windows 專屬視窗行為（系統匣/原生選單/置頂/Pin/透明度）：經
+# raw-window-handle 取得 HWND 後以 Win32 FFI 操作（platform::windows）。
+raw-window-handle = "0.6"

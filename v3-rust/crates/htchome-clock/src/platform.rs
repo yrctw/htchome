@@ -1,0 +1,1483 @@
+//! 共通行為與 macOS 平台整合（對應原版 `App.xaml.cs` + 各主視窗共通邏輯）。
+//!
+//! 涵蓋：
+//! - [`SharedState`]：主視窗 / Options / 選單共用的設定狀態（GPUI entity）。
+//!   各樣式 view 整合方式：view 持有 `Entity<SharedState>`，
+//!   render 時讀 `shared.read(cx).settings`，並以 `cx.observe_in(&shared, ...)`
+//!   在設定變更時重繪 / 套用視窗行為；天氣動畫線以
+//!   `shared.read(cx).demo`（[`DemoRequest`]，含 generation）接收 Demo 觸發。
+//! - `-c` 自訂 config（原版 `App.xaml.cs`：`-c`/`/c` + `*.config` 路徑）。
+//! - 永遠置頂 / Pin / 透明度 / 無邊框：GPUI 無對應 API，經 raw-window-handle
+//!   取得 NSView 後以 objc2 操作 NSWindow（macOS）；Windows 見
+//!   `platform::windows`（Win32 FFI：系統匣、原生選單、置頂/Pin/透明度）。
+//! - 開機啟動：LaunchAgent plist（原版為 Windows 登錄 Run 機碼）。
+//! - Menu bar status item（原版 tray icon + 選單：Close、Widgets 子選單）。
+//!
+//! 與原版的刻意差異（macOS 等效設計，見回報）：
+//! - Pin 原版僅禁止拖曳；macOS 版另加桌面層級（level -1、所有 Space 顯示、
+//!   Exposé 不移動），TopMost 開啟時層級以 TopMost 為準。
+//! - ShowTaskbarIcon（`!UseTrayIcon`）對應 Dock 圖示顯示/隱藏
+//!   （NSApplication activation policy Regular/Accessory）。
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use gpui::{AnyWindowHandle, Size, Window, px, size};
+use htchome_core::settings::{self, ClockSettings, ClockStyle};
+
+/// Demo 子選單項目（原版 FlipClock/Modern/Wide/Sense4 右鍵選單 Demo）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DemoKind {
+    Clouds,
+    Lightning,
+    Snow,
+    Rain,
+}
+
+impl DemoKind {
+    pub const ALL: [DemoKind; 4] = [
+        DemoKind::Clouds,
+        DemoKind::Lightning,
+        DemoKind::Snow,
+        DemoKind::Rain,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DemoKind::Clouds => "Clouds",
+            DemoKind::Lightning => "Lightning",
+            DemoKind::Snow => "Snow",
+            DemoKind::Rain => "Rain",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.to_ascii_lowercase().as_str() {
+            "clouds" | "cloud" => Some(DemoKind::Clouds),
+            "lightning" => Some(DemoKind::Lightning),
+            "snow" => Some(DemoKind::Snow),
+            "rain" => Some(DemoKind::Rain),
+            _ => None,
+        }
+    }
+}
+
+/// Demo 觸發介面：選單點選後寫入 [`SharedState::demo`]，generation 遞增，
+/// 天氣動畫 view 觀察 SharedState 變更、比對 generation 判斷是否為新觸發
+/// （原版 Snow handler 本身為空實作，僅 Clouds/Lightning/Rain 有動畫）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DemoRequest {
+    pub kind: DemoKind,
+    pub generation: u64,
+}
+
+/// 依目前樣式開啟的 Options 視窗種類（原版三個 Options 視窗）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptionsKind {
+    /// FlipClockOptions：General / Weather / Style / Extras / About。
+    Flip,
+    /// AnalogClockOptions：General（含時鐘名稱）/ Style / Extras / About。
+    Analog,
+    /// DualClockOptions：General（雙時區/雙名稱）/ Style / Extras / About。
+    Dual,
+}
+
+pub fn options_kind(style: ClockStyle) -> OptionsKind {
+    match style {
+        ClockStyle::AnalogClockBig | ClockStyle::AnalogClockSmall => OptionsKind::Analog,
+        ClockStyle::DualClock => OptionsKind::Dual,
+        _ => OptionsKind::Flip,
+    }
+}
+
+/// 樣式顯示名稱（Options 樣式選擇與佔位畫面用；原版以預覽圖呈現、無文字標籤）。
+pub fn style_label(style: ClockStyle) -> &'static str {
+    match style {
+        ClockStyle::FlipClock => "FlipClock",
+        ClockStyle::AnalogClockBig => "AnalogClockBig",
+        ClockStyle::AnalogClockSmall => "AnalogClockSmall",
+        ClockStyle::DualClock => "DualClock",
+        ClockStyle::ModernFlipClock => "ModernFlipClock",
+        ClockStyle::WideFlipClock => "WideFlipClock",
+        ClockStyle::FlipClockNoWeather => "FlipClockNoWeather",
+        ClockStyle::Sense4FlipClock => "Sense4FlipClock",
+        ClockStyle::Sense4WideFlipClock => "Sense4WideFlipClock",
+    }
+}
+
+pub const ALL_STYLES: [ClockStyle; 9] = [
+    ClockStyle::Sense4FlipClock,
+    ClockStyle::Sense4WideFlipClock,
+    ClockStyle::FlipClock,
+    ClockStyle::FlipClockNoWeather,
+    ClockStyle::ModernFlipClock,
+    ClockStyle::WideFlipClock,
+    ClockStyle::AnalogClockBig,
+    ClockStyle::AnalogClockSmall,
+    ClockStyle::DualClock,
+];
+
+/// 是否為含天氣的樣式（原版此四種才建立 WeatherProviderManager、
+/// 右鍵選單才有 Demo/Refresh/ShowForecast）。
+pub fn style_has_weather(style: ClockStyle) -> bool {
+    matches!(
+        style,
+        ClockStyle::FlipClock
+            | ClockStyle::ModernFlipClock
+            | ClockStyle::WideFlipClock
+            | ClockStyle::Sense4FlipClock
+            | ClockStyle::Sense4WideFlipClock
+    )
+}
+
+/// 原版各主視窗尺寸（未縮放）。FlipClock 展開預報時高度 200→292（原版 280，加高修正預報溫度列裁切）、
+/// Sense4 292→370（尺寸表以 [`crate::styles::style_window_size`] 為準，
+/// 避免兩處定義不一致）。
+pub fn style_base_size(style: ClockStyle, show_forecast: bool) -> (f32, f32) {
+    crate::styles::style_window_size(style, show_forecast)
+}
+
+/// 主視窗實際尺寸 = 原版尺寸 × Scale（原版 ScaleTransform 縮放內容、
+/// 視窗尺寸不變；macOS 版改為視窗與內容同步縮放，視覺等效且不留透明邊）。
+pub fn style_window_size(settings: &ClockSettings) -> Size<gpui::Pixels> {
+    let scale = settings::clamp_scale(settings.common.scale) as f32;
+    let (w, mut h) = style_base_size(
+        settings.style,
+        settings.show_forecast && settings.show_weather,
+    );
+    // FlipClock 高度以 animation::window_height 為準（預報展開 292；
+    // 收合但顯示風速/濕度附加資訊 210；否則 200；含驗證用
+    // HTCHOME_FORCE_DETAILS 強制顯示）。
+    if settings.style == ClockStyle::FlipClock {
+        h = crate::animation::window_height(
+            settings,
+            settings.show_forecast,
+            std::env::var_os("HTCHOME_FORCE_DETAILS").is_some(),
+        );
+    }
+    size(px(w * scale), px(h * scale))
+}
+
+/// 命令列參數（原版 `-c`、`-noicon`；另加驗證用 `--open-options` / `--demo`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliOptions {
+    /// `-c <path>` 自訂設定檔（內容為 JSON；原版為 XML `.config`）。
+    pub config_path: Option<PathBuf>,
+    /// 原版 `-noicon`：即使 UseTrayIcon 也不顯示 tray/status item。
+    pub no_icon: bool,
+    /// 啟動即開啟 Options（驗證用；亦可用環境變數 `HTCHOME_OPEN_OPTIONS=1`）。
+    pub open_options: bool,
+    /// 啟動即觸發 Demo（驗證用；`--demo clouds|lightning|snow|rain`）。
+    pub demo: Option<DemoKind>,
+}
+
+impl CliOptions {
+    pub fn parse<I, S>(args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let args: Vec<String> = args.into_iter().map(|a| a.as_ref().to_string()).collect();
+        let mut cli = CliOptions::default();
+        let mut i = 0;
+        while i < args.len() {
+            let arg = &args[i];
+            match arg.as_str() {
+                // 原版：args 含 -c 或 /c 時，取結尾為 .config 的參數為設定檔。
+                // 此處同時支援 `-c <path>` 與 `-c=<path>`（path 不限副檔名）。
+                "-c" | "/c" | "--config" => {
+                    if let Some(next) = args.get(i + 1) {
+                        cli.config_path = Some(PathBuf::from(next));
+                        i += 1;
+                    }
+                }
+                "-noicon" | "--noicon" => cli.no_icon = true,
+                "--open-options" => cli.open_options = true,
+                "--demo" => {
+                    if let Some(next) = args.get(i + 1) {
+                        cli.demo = DemoKind::parse(next);
+                        i += 1;
+                    }
+                }
+                _ => {
+                    if let Some(path) = arg
+                        .strip_prefix("-c=")
+                        .or_else(|| arg.strip_prefix("--config="))
+                    {
+                        cli.config_path = Some(PathBuf::from(path));
+                    } else if let Some(kind) = arg.strip_prefix("--demo=") {
+                        cli.demo = DemoKind::parse(kind);
+                    } else if cli.config_path.is_none()
+                        && (arg.ends_with(".config") || arg.ends_with(".json"))
+                        && args.iter().any(|a| a == "-c" || a == "/c")
+                    {
+                        // 原版寫法：`Clock.exe -c "path\Clock.config"` 以外，
+                        // 亦容許 config 路徑出現在 -c 之前。
+                        cli.config_path = Some(PathBuf::from(arg));
+                    }
+                }
+            }
+            i += 1;
+        }
+        cli
+    }
+
+    pub fn from_env_and_args() -> Self {
+        let mut cli = Self::parse(std::env::args().skip(1));
+        if std::env::var_os("HTCHOME_OPEN_OPTIONS").is_some_and(|v| v != "0") {
+            cli.open_options = true;
+        }
+        if cli.demo.is_none() {
+            if let Ok(kind) = std::env::var("HTCHOME_DEMO") {
+                cli.demo = DemoKind::parse(&kind);
+            }
+        }
+        cli
+    }
+}
+
+/// 設定檔存取：預設走 core 的 `~/Library/Application Support/HTC Home/clock.json`；
+/// `-c` 指定路徑時改讀寫該檔（JSON 內容，原子寫入）。
+#[derive(Debug, Clone, Default)]
+pub struct ConfigStore {
+    pub path: Option<PathBuf>,
+}
+
+impl ConfigStore {
+    pub fn load(&self) -> ClockSettings {
+        let mut settings: ClockSettings = match &self.path {
+            None => settings::load("clock"),
+            Some(path) => std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default(),
+        };
+        // 日期格式間距調整遷移：舊版新增格式「M 月 d 日, ddd」改為
+        // 數字與月/日不加空格的「M月d日, ddd」（顯示 12月17日, 週四），
+        // 已存設定讀入時自動對應到新選項，下次存檔即寫回新字串。
+        if settings.date_format == "M 月 d 日, ddd" {
+            settings.date_format = "M月d日, ddd".to_string();
+        }
+        settings
+    }
+
+    pub fn save(&self, settings: &ClockSettings) -> std::io::Result<()> {
+        match &self.path {
+            None => settings::save("clock", settings),
+            Some(path) => {
+                if let Some(dir) = path.parent() {
+                    if !dir.as_os_str().is_empty() {
+                        std::fs::create_dir_all(dir)?;
+                    }
+                }
+                let text = serde_json::to_string_pretty(settings).map_err(std::io::Error::other)?;
+                let tmp = path.with_extension("tmp");
+                std::fs::write(&tmp, text)?;
+                std::fs::rename(&tmp, path)
+            }
+        }
+    }
+
+    /// 天氣快取檔路徑（原版 `Clock.Weather.data`）：預設與設定檔同目錄的
+    /// `clock.weather.json`；`-c` 自訂 config 時改為同目錄的
+    /// `<config 主檔名>.weather.json`，避免隔離 config 測試污染使用者快取。
+    pub fn weather_cache_path(&self) -> PathBuf {
+        match &self.path {
+            None => settings::settings_path("clock.weather"),
+            Some(path) => {
+                let stem = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "clock".to_string());
+                path.with_file_name(format!("{stem}.weather.json"))
+            }
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match &self.path {
+            None => settings::settings_path("clock").display().to_string(),
+            Some(path) => path.display().to_string(),
+        }
+    }
+}
+
+/// 主視窗 / Options / 選單共用狀態（GPUI entity，由 main 建立後傳入各 view）。
+pub struct SharedState {
+    pub settings: ClockSettings,
+    pub config: ConfigStore,
+    /// 天氣重新整理世代：Refresh 選單與 Options 套用時遞增，
+    /// 主視窗觀察到變更即重新抓取天氣。
+    pub refresh_generation: u64,
+    /// 最近一次 Demo 觸發（供天氣動畫 view 消費）。
+    pub demo: Option<DemoRequest>,
+    demo_generation: u64,
+    pub main_window: Option<AnyWindowHandle>,
+    pub options_window: Option<AnyWindowHandle>,
+    pub no_icon: bool,
+    /// 下次開啟 Options 時要顯示的分類（系統匣 About 用；OptionsView 消費後清除）。
+    pub options_tab_request: Option<&'static str>,
+    /// `HTC_HOME_CLOCK_STYLE` 環境變數覆寫的啟動樣式（驗證用）：
+    /// 存檔時還原為覆寫前的樣式，不寫回設定檔（使用者經選單/Options
+    /// 明確切換樣式時清除覆寫，見 `clear_style_override`）。
+    style_override: Option<ClockStyle>,
+    persisted_style: ClockStyle,
+}
+
+impl SharedState {
+    pub fn new(cli: &CliOptions) -> Self {
+        let config = ConfigStore {
+            path: cli.config_path.clone(),
+        };
+        let settings = config.load();
+        let persisted_style = settings.style;
+        Self {
+            settings,
+            config,
+            refresh_generation: 0,
+            demo: None,
+            demo_generation: 0,
+            main_window: None,
+            options_window: None,
+            no_icon: cli.no_icon,
+            options_tab_request: None,
+            style_override: None,
+            persisted_style,
+        }
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        if let Some(override_style) = self.style_override {
+            if self.settings.style == override_style {
+                let mut settings = self.settings.clone();
+                settings.style = self.persisted_style;
+                return self.config.save(&settings);
+            }
+        }
+        self.config.save(&self.settings)
+    }
+
+    /// 套用環境變數樣式覆寫（不寫回設定檔）。
+    pub fn apply_style_override(&mut self, style: ClockStyle) {
+        self.persisted_style = self.settings.style;
+        self.style_override = Some(style);
+        self.settings.style = style;
+    }
+
+    /// 使用者明確切換樣式後清除覆寫，之後存檔以新樣式為準。
+    pub fn clear_style_override(&mut self) {
+        self.style_override = None;
+        self.persisted_style = self.settings.style;
+    }
+
+    pub fn request_refresh(&mut self) {
+        self.refresh_generation = self.refresh_generation.wrapping_add(1);
+    }
+
+    pub fn request_demo(&mut self, kind: DemoKind) {
+        self.demo_generation = self.demo_generation.wrapping_add(1);
+        self.demo = Some(DemoRequest {
+            kind,
+            generation: self.demo_generation,
+        });
+    }
+}
+
+/// 滑鼠懸停時不透明、離開時回到設定透明度（原版 MouseEnter/MouseLeave 動畫；
+/// macOS 版直接切換 alphaValue，無動畫）。下限 0.05 避免視窗完全消失無法操作
+/// （原版透明度滑桿可到 100% 透明）。
+pub fn effective_opacity(settings: &ClockSettings, hovered: bool) -> f64 {
+    if hovered {
+        1.0
+    } else {
+        settings.common.opacity.clamp(0.05, 1.0)
+    }
+}
+
+/// 視窗層級：TopMost → floating(3)；Pin → 桌面層級(-1，低於一般視窗)；
+/// 其餘 → normal(0)。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn window_level(settings: &ClockSettings) -> i64 {
+    if settings.common.top_most {
+        3
+    } else if settings.common.pin {
+        -1
+    } else {
+        0
+    }
+}
+
+/// 套用主視窗共通行為：置頂/Pin 層級、透明度、不可拖曳（Pin）、
+/// 隱藏 traffic light、無陰影。開啟視窗後、設定變更後、hover 變更時呼叫。
+#[cfg(target_os = "macos")]
+pub fn apply_main_window_behavior(window: &Window, settings: &ClockSettings, hovered: bool) {
+    macos::apply_main_window_behavior(window, settings, hovered, true);
+}
+
+#[cfg(target_os = "windows")]
+pub fn apply_main_window_behavior(window: &Window, settings: &ClockSettings, hovered: bool) {
+    windows::apply_main_window_behavior(window, settings, hovered, true);
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn apply_main_window_behavior(_window: &Window, _settings: &ClockSettings, _hovered: bool) {}
+
+/// 同 [`apply_main_window_behavior`]，但不設定 NSWindow alpha（強制 1.0）：
+/// FlipClock 的透明度由 animation::hover_opacity_container 以 0.3s 動畫
+/// 處理，兩者同時套用會使有效透明度變成平方，故 FlipClock 走此路徑，
+/// 其餘樣式（無動畫容器）走一般路徑。
+#[cfg(target_os = "macos")]
+pub fn apply_main_window_behavior_without_alpha(
+    window: &Window,
+    settings: &ClockSettings,
+    hovered: bool,
+) {
+    macos::apply_main_window_behavior(window, settings, hovered, false);
+}
+
+#[cfg(target_os = "windows")]
+pub fn apply_main_window_behavior_without_alpha(
+    window: &Window,
+    settings: &ClockSettings,
+    hovered: bool,
+) {
+    windows::apply_main_window_behavior(window, settings, hovered, false);
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn apply_main_window_behavior_without_alpha(
+    _window: &Window,
+    _settings: &ClockSettings,
+    _hovered: bool,
+) {
+}
+
+/// 在主視窗上彈出原生右鍵選單（NSMenu，可超出視窗範圍、含 Demo 子選單與勾選狀態）。
+/// 項目對齊原版：天氣樣式為 Demo(Clouds/Lightning/Snow/Rain) / Refresh /
+/// Show forecast bar（勾選，無地點時停用）/ Pin / Show on top of all windows /
+/// Options / Close；非天氣樣式僅 Pin / TopMost / Options / Close。
+/// 點選結果經 [`crate::menu`] 命令佇列傳回 GPUI 主迴圈執行。
+#[cfg(target_os = "macos")]
+pub fn pop_up_context_menu(
+    window: &Window,
+    settings: &ClockSettings,
+    position: gpui::Point<gpui::Pixels>,
+) {
+    macos::pop_up_context_menu(window, settings, position);
+}
+
+#[cfg(target_os = "windows")]
+pub fn pop_up_context_menu(
+    window: &Window,
+    settings: &ClockSettings,
+    position: gpui::Point<gpui::Pixels>,
+) {
+    windows::pop_up_context_menu(window, settings, position);
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn pop_up_context_menu(
+    _window: &Window,
+    _settings: &ClockSettings,
+    _position: gpui::Point<gpui::Pixels>,
+) {
+}
+
+/// 開始拖曳主視窗（左鍵按下且未 Pin 時呼叫）。
+/// macOS 走 GPUI 實作；Windows GPUI 未實作，改 Win32 訊息（見 windows 模組）。
+#[cfg(target_os = "windows")]
+pub fn start_window_move(window: &Window) {
+    windows::start_window_move(window);
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn start_window_move(window: &Window) {
+    window.start_window_move();
+}
+
+/// 更新原生選單（系統匣）用的設定快照；macOS 選單開啟時即時建立，無需快照。
+#[cfg(target_os = "windows")]
+pub fn update_menu_settings(settings: &ClockSettings) {
+    windows::update_menu_settings(settings);
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn update_menu_settings(_settings: &ClockSettings) {}
+
+/// 結束程式前移除系統匣圖示（Windows；macOS status item 隨程序結束消失）。
+#[cfg(target_os = "windows")]
+pub fn remove_tray_icon() {
+    windows::remove_tray_icon();
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn remove_tray_icon() {}
+
+/// 從 ICO 容器挑選最接近目標尺寸的圖示資源，回傳 (offset, len)。
+/// ICO 目錄：reserved(2) type(2) count(2)，每筆 16 bytes
+/// （width/height 各 1 byte，0 表示 256；bytesInRes offset 8、imageOffset 12）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn ico_best_entry(ico: &[u8], target: u32) -> Option<(usize, usize)> {
+    if ico.len() < 6 {
+        return None;
+    }
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    let mut best: Option<(u32, usize, usize)> = None;
+    for i in 0..count {
+        let entry = 6 + i * 16;
+        if entry + 16 > ico.len() {
+            break;
+        }
+        let width = match ico[entry] {
+            0 => 256,
+            w => w as u32,
+        };
+        let len = u32::from_le_bytes(ico[entry + 8..entry + 12].try_into().ok()?) as usize;
+        let offset = u32::from_le_bytes(ico[entry + 12..entry + 16].try_into().ok()?) as usize;
+        if offset + len > ico.len() || len == 0 {
+            continue;
+        }
+        let diff = width.abs_diff(target);
+        if best.is_none_or(|(best_diff, _, _)| diff < best_diff) {
+            best = Some((diff, offset, len));
+        }
+    }
+    best.map(|(_, offset, len)| (offset, len))
+}
+
+/// Dock 圖示顯示/隱藏（原版 ShowTaskbarIcon 的 macOS 等效）。
+/// `use_tray_icon=true`（不顯示工作列圖示）→ Accessory（無 Dock 圖示）；
+/// 反之 Regular。注意：Accessory 時 menu bar 仍顯示 app 選單（GPUI 設定）。
+/// Dock 隱藏僅在選單列圖示存在時才成立（use_tray_icon 且非
+/// --no-icon），否則保留 Dock 圖示避免無入口可開啟設定/結束。
+#[cfg(target_os = "macos")]
+pub fn sync_dock_icon(settings: &ClockSettings, no_icon: bool) {
+    macos::set_activation_policy(!settings.common.use_tray_icon || no_icon);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn sync_dock_icon(_settings: &ClockSettings, _no_icon: bool) {}
+
+/// 啟動/開啟失敗的錯誤回報：Windows release 無 console
+/// （windows_subsystem = "windows"），改寫入 %TEMP% log 並彈
+/// MessageBox，避免靜默吞掉；其他平台同時 eprintln + temp log。
+pub fn report_error(message: &str) {
+    eprintln!("{message}");
+    let log_path = std::env::temp_dir().join("htchome-clock-error.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        use std::io::Write as _;
+        let _ = writeln!(file, "{message}");
+    }
+    #[cfg(target_os = "windows")]
+    windows::message_box_error(message);
+}
+
+/// Tray/status item 選單命令（原生選單回呼經佇列傳回 GPUI 主迴圈處理）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayCommand {
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    Close,
+    LaunchWidget(PathBuf),
+}
+
+static TRAY_COMMANDS: Mutex<VecDeque<TrayCommand>> = Mutex::new(VecDeque::new());
+
+pub fn push_tray_command(command: TrayCommand) {
+    if let Ok(mut queue) = TRAY_COMMANDS.lock() {
+        queue.push_back(command);
+    }
+}
+
+/// 原生選單是否正在追蹤（NSMenu popUp 的巢狀 run loop 期間）。
+/// 命令 poll 迴圈在此期間不執行佇列命令，避免選單未關閉時重入更新。
+static MENU_TRACKING: AtomicBool = AtomicBool::new(false);
+
+pub fn menu_is_tracking() -> bool {
+    MENU_TRACKING.load(Ordering::SeqCst)
+}
+
+pub fn drain_tray_commands() -> Vec<TrayCommand> {
+    match TRAY_COMMANDS.lock() {
+        Ok(mut queue) => queue.drain(..).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// 同步 menu bar status item（`enabled = use_tray_icon && !no_icon`）。
+/// 選單對齊原版 tray：Widgets 子選單（找到的兄弟 widget）+ Close。
+#[cfg(target_os = "macos")]
+pub fn sync_status_item(enabled: bool) {
+    macos::sync_status_item(enabled);
+}
+
+#[cfg(target_os = "windows")]
+pub fn sync_status_item(enabled: bool) {
+    windows::sync_status_item(enabled);
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn sync_status_item(_enabled: bool) {}
+
+/// 尋找兄弟 widget（原版檢查同目錄 Weather.exe 等是否存在）。
+/// 搜尋：執行檔同目錄的 binary、.app 同層目錄、~/Applications、/Applications。
+pub fn find_sibling_widgets() -> Vec<(String, PathBuf)> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let home_apps = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Applications"));
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = &exe_dir {
+        dirs.push(dir.clone());
+        // .app bundle：Contents/MacOS → 上三層為 .app 所在目錄。
+        if let Some(apps_dir) = dir.ancestors().nth(3) {
+            dirs.push(apps_dir.to_path_buf());
+        }
+    }
+    if let Some(dir) = home_apps {
+        dirs.push(dir);
+    }
+    dirs.push(PathBuf::from("/Applications"));
+
+    #[cfg(not(target_os = "windows"))]
+    let widgets = [
+        ("Weather", "htchome-weather", "HTC Home Weather.app"),
+        ("Photos", "htchome-photos", "HTC Home Photos.app"),
+        ("News", "htchome-news", "HTC Home News.app"),
+    ];
+    #[cfg(target_os = "windows")]
+    let widgets = [
+        ("Weather", "htchome-weather.exe", "htchome-weather.exe"),
+        ("Photos", "htchome-photos.exe", "htchome-photos.exe"),
+        ("News", "htchome-news.exe", "htchome-news.exe"),
+    ];
+    let mut found = Vec::new();
+    for (label, binary, app) in widgets {
+        'search: for dir in &dirs {
+            for name in [app, binary] {
+                let candidate = dir.join(name);
+                if candidate.exists() {
+                    found.push((label.to_string(), candidate));
+                    break 'search;
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Windows 子程序一律 CREATE_NO_WINDOW，避免 GUI app 跳出
+/// 終端機視窗（cmd/reg/tar 等）；其他平台 no-op。
+pub fn no_window(command: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+/// 播放天氣音效 wav：Windows 走 WinMM PlaySound（無子程序），
+/// 其他平台由呼叫端 afplay。
+#[cfg(target_os = "windows")]
+pub fn play_wav_file(path: &Path) {
+    windows::play_wav_file(path);
+}
+
+pub fn launch_widget(path: &Path) -> std::io::Result<()> {
+    if path.extension().is_some_and(|e| e == "app") {
+        std::process::Command::new("/usr/bin/open")
+            .arg(path)
+            .spawn()?;
+    } else {
+        no_window(&mut std::process::Command::new(path)).spawn()?;
+    }
+    Ok(())
+}
+
+pub fn open_url(url: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = no_window(&mut std::process::Command::new("cmd"))
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
+    }
+}
+
+/// LaunchAgent label（與打包腳本 bundle id 相同）。
+#[cfg(not(target_os = "windows"))]
+pub const LAUNCH_AGENT_LABEL: &str = "tw.yrc.htchome.clock";
+
+#[cfg(not(target_os = "windows"))]
+pub fn launch_agent_path() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    home.join("Library/LaunchAgents")
+        .join(format!("{LAUNCH_AGENT_LABEL}.plist"))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// LaunchAgent plist 內容（純函式，供測試）。自訂 config 時帶 `-c <path>`，
+/// 與原版登錄機碼只寫 exe 路徑相比多保留 config 參數。
+#[cfg(not(target_os = "windows"))]
+pub fn launch_agent_plist(exe: &Path, config_path: Option<&Path>) -> String {
+    let mut args = format!(
+        "        <string>{}</string>\n",
+        xml_escape(&exe.display().to_string())
+    );
+    if let Some(config) = config_path {
+        args.push_str("        <string>-c</string>\n");
+        args.push_str(&format!(
+            "        <string>{}</string>\n",
+            xml_escape(&config.display().to_string())
+        ));
+    }
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{LAUNCH_AGENT_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+{args}    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// 同步開機啟動：Windows 寫入/刪除登錄 Run 值（原版行為）；
+/// macOS 寫入或移除 LaunchAgent plist（不立即 bootstrap，下次登入生效；
+/// 停用時嘗試 bootout 已載入的 agent，失敗忽略）。
+#[cfg(target_os = "windows")]
+pub fn sync_autostart(enabled: bool, config_path: Option<&Path>) -> std::io::Result<()> {
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    if enabled {
+        let exe = std::env::current_exe()?;
+        let mut value = format!("\"{}\"", exe.display());
+        if let Some(config) = config_path {
+            value.push_str(&format!(" -c \"{}\"", config.display()));
+        }
+        let status = no_window(&mut std::process::Command::new("reg"))
+            .args([
+                "add",
+                RUN_KEY,
+                "/v",
+                "HTC Home Clock",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &value,
+                "/f",
+            ])
+            .status()?;
+        if !status.success() {
+            return Err(std::io::Error::other("reg add 失敗"));
+        }
+    } else {
+        let _ = no_window(&mut std::process::Command::new("reg"))
+            .args(["delete", RUN_KEY, "/v", "HTC Home Clock", "/f"])
+            .status();
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn sync_autostart(enabled: bool, config_path: Option<&Path>) -> std::io::Result<()> {
+    let path = launch_agent_path();
+    if enabled {
+        let exe = std::env::current_exe()?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&path, launch_agent_plist(&exe, config_path))?;
+    } else {
+        if path.exists() {
+            std::fs::remove_file(&path)?;
+        }
+        let uid = std::process::Command::new("/usr/bin/id")
+            .arg("-u")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if !uid.is_empty() {
+            let _ = std::process::Command::new("/bin/launchctl")
+                .args(["bootout", &format!("gui/{uid}/{LAUNCH_AGENT_LABEL}")])
+                .output();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+mod windows;
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::ffi::CString;
+    use std::ptr;
+    use std::sync::Mutex;
+
+    use gpui::Window;
+    use htchome_core::settings::ClockSettings;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{AnyThread, MainThreadMarker, class, define_class, msg_send, sel};
+    use objc2_foundation::NSObject;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    use super::{
+        DemoKind, TrayCommand, effective_opacity, find_sibling_widgets, push_tray_command,
+        style_has_weather, window_level,
+    };
+    use crate::menu::{ContextMenuCommand, push_context_command};
+
+    fn ns_window(window: &Window) -> Option<*mut AnyObject> {
+        let handle = <Window as HasWindowHandle>::window_handle(window).ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::AppKit(appkit) => {
+                let view = appkit.ns_view.as_ptr().cast::<AnyObject>();
+                // SAFETY: 指標來自 GPUI 的 AppKit window handle，為有效 NSView；
+                // 呼叫端皆在 GPUI 主執行緒（事件/觀察回呼）。
+                let ns_window: *mut AnyObject = unsafe { msg_send![view, window] };
+                if ns_window.is_null() {
+                    None
+                } else {
+                    Some(ns_window)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn apply_main_window_behavior(
+        window: &Window,
+        settings: &ClockSettings,
+        hovered: bool,
+        apply_alpha: bool,
+    ) {
+        let Some(ns_window) = ns_window(window) else {
+            return;
+        };
+        // NSWindowCollectionBehavior: CanJoinAllSpaces=1<<0, Stationary=1<<4,
+        // IgnoresCycle=1<<6, FullScreenAuxiliary=1<<8。
+        let behavior: u64 = if settings.common.top_most || settings.common.pin {
+            (1 << 0) | (1 << 4) | (1 << 6) | (1 << 8)
+        } else {
+            0
+        };
+        // SAFETY: ns_window 為有效 NSWindow，主執行緒呼叫；參數型別與
+        // AppKit 方法簽章相符（NSInteger/NSUInteger/CGFloat/BOOL）。
+        unsafe {
+            let _: () = msg_send![ns_window, setLevel: window_level(settings)];
+            let _: () = msg_send![ns_window, setCollectionBehavior: behavior];
+            let alpha = if apply_alpha {
+                effective_opacity(settings, hovered)
+            } else {
+                1.0
+            };
+            let _: () = msg_send![ns_window, setAlphaValue: alpha];
+            let _: () = msg_send![ns_window, setMovable: !settings.common.pin];
+            let _: () = msg_send![ns_window, setMovableByWindowBackground: false];
+            let _: () = msg_send![ns_window, setHasShadow: false];
+            // 無邊框：隱藏 traffic light（0=close, 1=miniaturize, 2=zoom）。
+            for button_kind in 0..3i64 {
+                let button: *mut AnyObject =
+                    msg_send![ns_window, standardWindowButton: button_kind];
+                if !button.is_null() {
+                    let _: () = msg_send![button, setHidden: true];
+                }
+            }
+        }
+    }
+
+    pub fn set_activation_policy(regular: bool) {
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+        // NSApplicationActivationPolicy: Regular=0, Accessory=1。
+        let policy: i64 = if regular { 0 } else { 1 };
+        // SAFETY: 主執行緒；sharedApplication 為有效 NSApplication。
+        unsafe {
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            let _: bool = msg_send![app, setActivationPolicy: policy];
+        }
+    }
+
+    fn ns_string(text: &str) -> *mut AnyObject {
+        let c_string = CString::new(text).unwrap_or_default();
+        // SAFETY: c_string 在呼叫期間有效；回傳 autoreleased NSString。
+        unsafe { msg_send![class!(NSString), stringWithUTF8String: c_string.as_ptr()] }
+    }
+
+    define_class!(
+        // SAFETY: NSObject 無 subclassing 特殊要求；不實作 Drop，ivars 由巨集管理。
+        #[unsafe(super(NSObject))]
+        struct TrayTarget;
+
+        impl TrayTarget {
+            #[unsafe(method(trayClose:))]
+            fn tray_close(&self, _sender: *mut AnyObject) {
+                push_tray_command(TrayCommand::Close);
+            }
+
+            #[unsafe(method(trayOptions:))]
+            fn tray_options(&self, _sender: *mut AnyObject) {
+                push_context_command(ContextMenuCommand::OpenOptions);
+            }
+
+            #[unsafe(method(trayAbout:))]
+            fn tray_about(&self, _sender: *mut AnyObject) {
+                push_context_command(ContextMenuCommand::OpenAbout);
+            }
+
+            #[unsafe(method(ctxDemo:))]
+            fn ctx_demo(&self, sender: *mut AnyObject) {
+                // SAFETY: sender 為我們建立的 NSMenuItem，tag 為 DemoKind 索引。
+                let tag: i64 = unsafe { msg_send![sender, tag] };
+                if let Some(kind) = DemoKind::ALL.get(tag as usize) {
+                    push_context_command(ContextMenuCommand::Demo(*kind));
+                }
+            }
+
+            #[unsafe(method(ctxRefresh:))]
+            fn ctx_refresh(&self, _sender: *mut AnyObject) {
+                push_context_command(ContextMenuCommand::Refresh);
+            }
+
+            #[unsafe(method(ctxForecast:))]
+            fn ctx_forecast(&self, _sender: *mut AnyObject) {
+                push_context_command(ContextMenuCommand::ToggleForecast);
+            }
+
+            #[unsafe(method(ctxPin:))]
+            fn ctx_pin(&self, _sender: *mut AnyObject) {
+                push_context_command(ContextMenuCommand::TogglePin);
+            }
+
+            #[unsafe(method(ctxTopMost:))]
+            fn ctx_top_most(&self, _sender: *mut AnyObject) {
+                push_context_command(ContextMenuCommand::ToggleTopMost);
+            }
+
+            #[unsafe(method(ctxOptions:))]
+            fn ctx_options(&self, _sender: *mut AnyObject) {
+                push_context_command(ContextMenuCommand::OpenOptions);
+            }
+
+            #[unsafe(method(ctxClose:))]
+            fn ctx_close(&self, _sender: *mut AnyObject) {
+                push_context_command(ContextMenuCommand::Close);
+            }
+
+            #[unsafe(method(popPendingMenu:))]
+            fn pop_pending_menu(&self, _sender: *mut AnyObject) {
+                // 由 performSelector:afterDelay: 在 run loop 觸發，此時已離開
+                // GPUI 事件處理（entity/App 借用已釋放），選單追蹤的巢狀
+                // run loop 期間 timer callback 更新 entity 不會重入借用。
+                let pending = PENDING_MENU
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some((view, settings, x, y)) = pending {
+                    pop_up_context_menu_now(view as *mut AnyObject, &settings, x, y);
+                }
+            }
+
+            #[unsafe(method(trayWidget:))]
+            fn tray_widget(&self, sender: *mut AnyObject) {
+                // SAFETY: sender 為我們建立的 NSMenuItem，tag 為 widget 索引。
+                let tag: i64 = unsafe { msg_send![sender, tag] };
+                if let Ok(widgets) = WIDGET_PATHS.lock() {
+                    if let Some(path) = widgets.get(tag as usize) {
+                        push_tray_command(TrayCommand::LaunchWidget(path.clone()));
+                    }
+                }
+            }
+        }
+    );
+
+    static WIDGET_PATHS: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+    /// 待彈出的右鍵選單（NSView 指標、設定快照、GPUI 座標）。
+    static PENDING_MENU: Mutex<Option<(usize, ClockSettings, f32, f32)>> = Mutex::new(None);
+    /// 以原始指標保存 status item / target（Retained::into_raw 洩漏一份參照，
+    /// 程序生命週期內有效；僅主執行緒存取）。
+    static STATUS_ITEM: Mutex<Option<usize>> = Mutex::new(None);
+    static TRAY_TARGET: Mutex<Option<usize>> = Mutex::new(None);
+
+    fn menu_item(
+        title: &str,
+        action: Option<objc2::runtime::Sel>,
+        target: *mut AnyObject,
+        tag: i64,
+        enabled: bool,
+    ) -> *mut AnyObject {
+        menu_item_checked(title, action, target, tag, enabled, false)
+    }
+
+    fn menu_item_checked(
+        title: &str,
+        action: Option<objc2::runtime::Sel>,
+        target: *mut AnyObject,
+        tag: i64,
+        enabled: bool,
+        checked: bool,
+    ) -> *mut AnyObject {
+        // SAFETY: 主執行緒建立 NSMenuItem；action 為 TrayTarget 方法或 nil。
+        unsafe {
+            let item: *mut AnyObject = msg_send![class!(NSMenuItem), alloc];
+            let item: *mut AnyObject = msg_send![
+                item,
+                initWithTitle: ns_string(title),
+                action: action,
+                keyEquivalent: ns_string("")
+            ];
+            if !target.is_null() {
+                let _: () = msg_send![item, setTarget: target];
+            }
+            let _: () = msg_send![item, setTag: tag];
+            let _: () = msg_send![item, setEnabled: enabled];
+            // NSControlStateValueOn = 1, Off = 0。
+            let _: () = msg_send![item, setState: if checked { 1i64 } else { 0i64 }];
+            item
+        }
+    }
+
+    /// 選單 target 單例（洩漏保存，程序生命週期內有效；僅主執行緒呼叫）。
+    fn tray_target() -> *mut AnyObject {
+        let mut target_slot = TRAY_TARGET.lock().unwrap_or_else(|e| e.into_inner());
+        match *target_slot {
+            Some(ptr) => ptr as *mut AnyObject,
+            None => {
+                let target = TrayTarget::alloc().set_ivars(());
+                // SAFETY: TrayTarget 為 NSObject subclass，主執行緒 init。
+                let target: Retained<TrayTarget> = unsafe { msg_send![super(target), init] };
+                let ptr = Retained::into_raw(target).cast::<AnyObject>();
+                *target_slot = Some(ptr as usize);
+                ptr
+            }
+        }
+    }
+
+    pub fn pop_up_context_menu(
+        window: &Window,
+        settings: &ClockSettings,
+        position: gpui::Point<gpui::Pixels>,
+    ) {
+        if MainThreadMarker::new().is_none() || super::menu_is_tracking() {
+            return;
+        }
+        let handle = match <Window as HasWindowHandle>::window_handle(window) {
+            Ok(handle) => handle,
+            Err(_) => return,
+        };
+        let view = match handle.as_raw() {
+            RawWindowHandle::AppKit(appkit) => appkit.ns_view.as_ptr().cast::<AnyObject>(),
+            _ => return,
+        };
+        // 不可在此同步 popUp：呼叫端在 GPUI 事件處理中（entity 借用中），
+        // NSMenu 追蹤的巢狀 run loop 會 drain main dispatch queue，
+        // 每秒 timer 的 entity update 重入借用而 panic/abort
+        // （2026-12-17 crash）。改以 performSelector:afterDelay:0 延後到
+        // run loop 下一輪、離開 GPUI 事件處理後再彈出。
+        {
+            let mut pending = PENDING_MENU.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.is_some() {
+                return;
+            }
+            *pending = Some((
+                view as usize,
+                settings.clone(),
+                position.x.as_f32(),
+                position.y.as_f32(),
+            ));
+        }
+        let target = tray_target();
+        // SAFETY: 主執行緒；target 為 TrayTarget 單例，selector 存在。
+        unsafe {
+            let _: () = msg_send![
+                target,
+                performSelector: sel!(popPendingMenu:),
+                withObject: ptr::null_mut::<AnyObject>(),
+                afterDelay: 0.0f64
+            ];
+        }
+    }
+
+    fn pop_up_context_menu_now(
+        view: *mut AnyObject,
+        settings: &ClockSettings,
+        position_x: f32,
+        position_y: f32,
+    ) {
+        let target = tray_target();
+        // SAFETY: 主執行緒 AppKit 呼叫；view 為 GPUI NSView，座標為 points。
+        unsafe {
+            let menu: *mut AnyObject = msg_send![class!(NSMenu), alloc];
+            let menu: *mut AnyObject = msg_send![menu, initWithTitle: ns_string("")];
+            let _: () = msg_send![menu, setAutoenablesItems: false];
+            let add = |item: *mut AnyObject| {
+                let _: () = msg_send![menu, addItem: item];
+            };
+            let separator = || {
+                let item: *mut AnyObject = msg_send![class!(NSMenuItem), separatorItem];
+                add(item);
+            };
+
+            let lang = &settings.common.language;
+            let tr = htchome_ui::settings_ui::tr;
+            if style_has_weather(settings.style) {
+                // Demo 子選單。
+                let demo_item = menu_item(tr(lang, "Demo", "示範"), None, ptr::null_mut(), 0, true);
+                let submenu: *mut AnyObject = msg_send![class!(NSMenu), alloc];
+                let submenu: *mut AnyObject =
+                    msg_send![submenu, initWithTitle: ns_string(tr(lang, "Demo", "示範"))];
+                let _: () = msg_send![submenu, setAutoenablesItems: false];
+                for (index, kind) in DemoKind::ALL.iter().enumerate() {
+                    let entry = menu_item(
+                        match kind {
+                            DemoKind::Clouds => tr(lang, "Clouds", "雲"),
+                            DemoKind::Lightning => tr(lang, "Lightning", "閃電"),
+                            DemoKind::Snow => tr(lang, "Snow", "雪"),
+                            DemoKind::Rain => tr(lang, "Rain", "雨"),
+                        },
+                        Some(sel!(ctxDemo:)),
+                        target,
+                        index as i64,
+                        true,
+                    );
+                    let _: () = msg_send![submenu, addItem: entry];
+                }
+                let _: () = msg_send![demo_item, setSubmenu: submenu];
+                add(demo_item);
+
+                add(menu_item(
+                    tr(lang, "Refresh", "重新整理"),
+                    Some(sel!(ctxRefresh:)),
+                    target,
+                    0,
+                    true,
+                ));
+                // 原版 ContextMenuOpened：無地點時 ShowForecast 停用。
+                let has_location = settings
+                    .location_code
+                    .as_deref()
+                    .is_some_and(|code| !code.is_empty());
+                add(menu_item_checked(
+                    tr(lang, "Show forecast bar", "顯示預報列"),
+                    Some(sel!(ctxForecast:)),
+                    target,
+                    0,
+                    has_location,
+                    settings.show_forecast,
+                ));
+                separator();
+            }
+
+            add(menu_item_checked(
+                tr(lang, "Pin", "釘選"),
+                Some(sel!(ctxPin:)),
+                target,
+                0,
+                true,
+                settings.common.pin,
+            ));
+            add(menu_item_checked(
+                tr(lang, "Show on top of all windows", "顯示在所有視窗最上層"),
+                Some(sel!(ctxTopMost:)),
+                target,
+                0,
+                true,
+                settings.common.top_most,
+            ));
+            separator();
+            add(menu_item(
+                tr(lang, "Options…", "設定⋯"),
+                Some(sel!(ctxOptions:)),
+                target,
+                0,
+                true,
+            ));
+            add(menu_item(
+                tr(lang, "Close", "關閉"),
+                Some(sel!(ctxClose:)),
+                target,
+                0,
+                true,
+            ));
+
+            // GPUI 座標原點左上、NSView 左下，y 需翻轉。
+            let bounds: objc2_foundation::NSRect = msg_send![view, bounds];
+            let location = objc2_foundation::NSPoint::new(
+                position_x as f64,
+                bounds.size.height - position_y as f64,
+            );
+            super::MENU_TRACKING.store(true, super::Ordering::SeqCst);
+            let _: bool = msg_send![
+                menu,
+                popUpMenuPositioningItem: ptr::null_mut::<AnyObject>(),
+                atLocation: location,
+                inView: view
+            ];
+            super::MENU_TRACKING.store(false, super::Ordering::SeqCst);
+        }
+    }
+
+    pub fn sync_status_item(enabled: bool) {
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+        // SAFETY: 以下皆主執行緒 AppKit 呼叫；指標來自 AppKit 或 into_raw 保存。
+        unsafe {
+            let status_bar: *mut AnyObject = msg_send![class!(NSStatusBar), systemStatusBar];
+            let mut slot = STATUS_ITEM.lock().unwrap_or_else(|e| e.into_inner());
+            if !enabled {
+                if let Some(ptr) = slot.take() {
+                    let item = ptr as *mut AnyObject;
+                    let _: () = msg_send![status_bar, removeStatusItem: item];
+                    // 釋放 into_raw 保存的參照。
+                    drop(Retained::<AnyObject>::from_raw(item));
+                }
+                return;
+            }
+
+            let item = match *slot {
+                Some(ptr) => ptr as *mut AnyObject,
+                None => {
+                    // NSVariableStatusItemLength = -1。
+                    let item: *mut AnyObject = msg_send![status_bar, statusItemWithLength: -1.0f64];
+                    let retained = Retained::<AnyObject>::retain(item)
+                        .expect("statusItemWithLength 回傳有效物件");
+                    *slot = Some(Retained::into_raw(retained) as usize);
+                    item
+                }
+            };
+
+            // 按鈕圖示：SF Symbol clock（template，隨 menu bar 外觀反色），
+            // 失敗時退回文字標題。
+            let button: *mut AnyObject = msg_send![item, button];
+            if !button.is_null() {
+                let image: *mut AnyObject = msg_send![
+                    class!(NSImage),
+                    imageWithSystemSymbolName: ns_string("clock"),
+                    accessibilityDescription: ns_string("HTC Home")
+                ];
+                if !image.is_null() {
+                    let _: () = msg_send![image, setTemplate: true];
+                    let _: () = msg_send![button, setImage: image];
+                    // NSImageOnly = 1。
+                    let _: () = msg_send![button, setImagePosition: 1i64];
+                    let _: () = msg_send![button, setTitle: ns_string("")];
+                } else {
+                    let _: () = msg_send![button, setTitle: ns_string("HTC")];
+                }
+                let _: () = msg_send![button, setToolTip: ns_string("HTC Home")];
+            }
+
+            let target = tray_target();
+
+            // 選單：設定/關於（Dock 隱藏時選單列為主要入口）+
+            // Widgets 子選單 + 關閉。
+            let widgets = find_sibling_widgets();
+            if let Ok(mut paths) = WIDGET_PATHS.lock() {
+                *paths = widgets.iter().map(|(_, p)| p.clone()).collect();
+            }
+            let menu: *mut AnyObject = msg_send![class!(NSMenu), alloc];
+            let menu: *mut AnyObject = msg_send![menu, initWithTitle: ns_string("")];
+            let _: () = msg_send![menu, setAutoenablesItems: false];
+
+            let zh = htchome_ui::settings_ui::system_prefers_zh_tw();
+            let options = menu_item(
+                if zh { "設定⋯" } else { "Options…" },
+                Some(sel!(trayOptions:)),
+                target,
+                0,
+                true,
+            );
+            let _: () = msg_send![menu, addItem: options];
+            let about = menu_item(
+                if zh { "關於⋯" } else { "About…" },
+                Some(sel!(trayAbout:)),
+                target,
+                0,
+                true,
+            );
+            let _: () = msg_send![menu, addItem: about];
+
+            let widgets_item = menu_item(
+                if htchome_ui::settings_ui::system_prefers_zh_tw() {
+                    "Widget"
+                } else {
+                    "Widgets"
+                },
+                None,
+                ptr::null_mut(),
+                0,
+                true,
+            );
+            let submenu: *mut AnyObject = msg_send![class!(NSMenu), alloc];
+            let submenu: *mut AnyObject = msg_send![submenu, initWithTitle: ns_string("Widget")];
+            let _: () = msg_send![submenu, setAutoenablesItems: false];
+            if widgets.is_empty() {
+                let none = menu_item("(未安裝其他 widget)", None, ptr::null_mut(), 0, false);
+                let _: () = msg_send![submenu, addItem: none];
+            } else {
+                for (index, (label, _)) in widgets.iter().enumerate() {
+                    let entry =
+                        menu_item(label, Some(sel!(trayWidget:)), target, index as i64, true);
+                    let _: () = msg_send![submenu, addItem: entry];
+                }
+            }
+            let _: () = msg_send![widgets_item, setSubmenu: submenu];
+            let _: () = msg_send![menu, addItem: widgets_item];
+
+            let separator: *mut AnyObject = msg_send![class!(NSMenuItem), separatorItem];
+            let _: () = msg_send![menu, addItem: separator];
+            let close = menu_item(
+                if zh { "關閉" } else { "Close" },
+                Some(sel!(trayClose:)),
+                target,
+                0,
+                true,
+            );
+            let _: () = msg_send![menu, addItem: close];
+
+            let _: () = msg_send![item, setMenu: menu];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parse_original_dash_c() {
+        let cli = CliOptions::parse(["-c", "/tmp/Clock.config"]);
+        assert_eq!(cli.config_path, Some(PathBuf::from("/tmp/Clock.config")));
+        let cli = CliOptions::parse(["/c", "custom.json", "-noicon"]);
+        assert_eq!(cli.config_path, Some(PathBuf::from("custom.json")));
+        assert!(cli.no_icon);
+        let cli = CliOptions::parse(["--config=/tmp/x.json", "--open-options", "--demo=rain"]);
+        assert_eq!(cli.config_path, Some(PathBuf::from("/tmp/x.json")));
+        assert!(cli.open_options);
+        assert_eq!(cli.demo, Some(DemoKind::Rain));
+        // 無 -c 時 .config 參數不視為設定檔（原版需 -c 才啟用）。
+        let cli = CliOptions::parse(["/tmp/Clock.config"]);
+        assert_eq!(cli.config_path, None);
+    }
+
+    #[test]
+    fn style_sizes_match_original() {
+        assert_eq!(
+            style_base_size(ClockStyle::FlipClock, false),
+            (500.0, 200.0)
+        );
+        assert_eq!(style_base_size(ClockStyle::FlipClock, true), (500.0, 292.0));
+        assert_eq!(
+            style_base_size(ClockStyle::AnalogClockBig, false),
+            (300.0, 300.0)
+        );
+        assert_eq!(
+            style_base_size(ClockStyle::AnalogClockSmall, false),
+            (220.0, 220.0)
+        );
+        assert_eq!(
+            style_base_size(ClockStyle::DualClock, false),
+            (422.0, 200.0)
+        );
+        assert_eq!(
+            options_kind(ClockStyle::AnalogClockSmall),
+            OptionsKind::Analog
+        );
+        assert_eq!(options_kind(ClockStyle::DualClock), OptionsKind::Dual);
+        assert_eq!(options_kind(ClockStyle::Sense4FlipClock), OptionsKind::Flip);
+    }
+
+    #[test]
+    fn level_and_opacity_rules() {
+        let mut settings = ClockSettings::default();
+        assert_eq!(window_level(&settings), 0);
+        settings.common.pin = true;
+        assert_eq!(window_level(&settings), -1);
+        settings.common.top_most = true;
+        assert_eq!(window_level(&settings), 3);
+        settings.common.opacity = 0.0;
+        assert_eq!(effective_opacity(&settings, false), 0.05);
+        assert_eq!(effective_opacity(&settings, true), 1.0);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn launch_agent_plist_contains_exe_and_config() {
+        let plist = launch_agent_plist(
+            Path::new("/Applications/HTC Home Clock.app/Contents/MacOS/htchome-clock"),
+            Some(Path::new("/tmp/a&b.json")),
+        );
+        assert!(plist.contains("tw.yrc.htchome.clock"));
+        assert!(plist.contains("htchome-clock</string>"));
+        assert!(plist.contains("<string>-c</string>"));
+        assert!(plist.contains("/tmp/a&amp;b.json"));
+        assert!(plist.contains("<key>RunAtLoad</key>"));
+    }
+
+    #[test]
+    fn ico_best_entry_picks_closest_size() {
+        // 合成 ICO：16x16 與 32x32 兩筆。
+        let mut ico = vec![0u8; 6 + 32 + 8];
+        ico[2] = 1; // type = icon
+        ico[4] = 2; // count
+        ico[6] = 16;
+        ico[6 + 8] = 4; // len
+        ico[6 + 12] = 38; // offset
+        ico[22] = 32;
+        ico[22 + 8] = 4;
+        ico[22 + 12] = 42;
+        assert_eq!(ico_best_entry(&ico, 16), Some((38, 4)));
+        assert_eq!(ico_best_entry(&ico, 32), Some((42, 4)));
+        assert_eq!(ico_best_entry(&ico, 48), Some((42, 4)));
+        assert_eq!(ico_best_entry(&[], 32), None);
+        // 原版 clock_icon.ico 可解析且範圍有效。
+        let real = include_bytes!("../../../assets/icons/clock_icon.ico");
+        let (offset, len) = ico_best_entry(real, 32).expect("clock_icon.ico 應可解析");
+        assert!(offset + len <= real.len());
+    }
+
+    #[test]
+    fn config_store_custom_path_round_trip() {
+        let dir = std::env::temp_dir().join(format!("htchome-options-test-{}", std::process::id()));
+        let path = dir.join("custom.config");
+        let store = ConfigStore {
+            path: Some(path.clone()),
+        };
+        let mut settings = ClockSettings::default();
+        settings.common.pin = true;
+        store.save(&settings).unwrap();
+        let loaded = store.load();
+        assert!(loaded.common.pin);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

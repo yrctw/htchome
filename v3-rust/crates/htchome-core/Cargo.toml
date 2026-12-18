@@ -1,0 +1,12 @@
+[package]
+name = "htchome-core"
+description = "HTC Home 重寫共用核心：設定、天氣模型與供應商"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
