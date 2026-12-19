@@ -251,7 +251,7 @@ fn style_preview_bytes(style: ClockStyle) -> &'static [u8] {
         }
         // 新增樣式無原版預覽圖：以英文介面實際畫面擷取製作
         // （HTCHOME_CAPTURE_PNG render_to_image，白底合成，
-        // 507x231，與其他預覽圖同風格）。
+        // 507x205（2026-12-19 底框加寬後重拍），與其他預覽圖同風格）。
         ClockStyle::Sense4WideFlipClock => {
             include_bytes!("../../../assets/previews/sense4wideflipclock_preview.png")
         }
@@ -1060,6 +1060,32 @@ impl OptionsView {
         enabled: bool,
         setter: fn(&mut ClockSettings, &str),
     ) -> impl IntoElement {
+        self.dropdown_impl(cx, kind, current_label, items, enabled, setter, false)
+    }
+
+    /// 字型下拉：每項右側附該字型渲染的預覽樣本（名稱本身與
+    /// 下拉一般文字維持設定頁預設字型；「預設」項以預設鏈渲染）。
+    fn font_dropdown(
+        &self,
+        cx: &mut Context<Self>,
+        current_label: String,
+        items: Vec<(String, String)>,
+        setter: fn(&mut ClockSettings, &str),
+    ) -> impl IntoElement {
+        self.dropdown_impl(cx, Dropdown::Font, current_label, items, true, setter, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dropdown_impl(
+        &self,
+        cx: &mut Context<Self>,
+        kind: Dropdown,
+        current_label: String,
+        items: Vec<(String, String)>,
+        enabled: bool,
+        setter: fn(&mut ClockSettings, &str),
+        font_preview: bool,
+    ) -> impl IntoElement {
         let theme = self.theme();
         let open = self.open_dropdown == Some(kind) && enabled;
         let mut col = div()
@@ -1105,7 +1131,20 @@ impl OptionsView {
                 .border_color(theme.border)
                 .rounded(px(8.0))
                 .bg(theme.card_bg);
+            let lang = self.draft.common.language.clone();
             for (index, (value, label)) in items.into_iter().enumerate() {
+                // 字型預覽樣本涵蓋拉丁/數字/繁中/溫度符號，
+                // 以該字型渲染（缺字 fallback 預設鏈、不顯示豆腐）。
+                // 系統字型約數百項，樣本短且 GPUI 快取 text layout，
+                // 開啟清單不卡頓（實測見 PARITY.md）。
+                let preview = font_preview.then(|| {
+                    div()
+                        .ml_2()
+                        .whitespace_nowrap()
+                        .text_size(px(13.0))
+                        .font(default_font(&lang, &value))
+                        .child(tr(&lang, "AaBb 123 21° Preview", "AaBb 123 21° 字型預覽"))
+                });
                 list = list.child(
                     div()
                         // 字型清單可達數百至上千項，id 間距放大避免
@@ -1113,6 +1152,9 @@ impl OptionsView {
                         .id(("dropdown-item", kind as usize * 1_000_000 + index))
                         .px_2()
                         .py_1()
+                        .flex()
+                        .items_center()
+                        .justify_between()
                         .cursor_pointer()
                         .hover(|style| style.bg(theme.selection_bg))
                         .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -1120,7 +1162,15 @@ impl OptionsView {
                             this.open_dropdown = None;
                             this.mark_dirty(cx);
                         }))
-                        .child(label),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(label),
+                        )
+                        .children(preview),
                 );
             }
             col = col.child(list);
@@ -1295,9 +1345,10 @@ impl OptionsView {
         // Sans；拉丁：Helvetica Neue → Segoe UI → Noto Sans →
         // Arial → Sans），其餘為
         // 系統已安裝字型 family（去重排序，清單可捲動且滾輪不
-        // 連動頁面）。選自訂字型後缺字 fallback 到預設鏈；設定
-        // 頁即時預覽，時鐘於套用後生效。翻頁數字等原版專用字體
-        // （Droid）不變。
+        // 連動頁面，每項附該字型預覽樣本）。自訂字型只套用時鐘
+        // 資訊文字（日期/氣溫/地點/天氣等），設定視窗維持預設
+        // 字型；缺字 fallback 到預設鏈，時鐘於套用後生效。
+        // 翻頁數字為圖片、維持原版外觀。
         col = col.child(
             div()
                 .mt_2()
@@ -1316,18 +1367,15 @@ impl OptionsView {
                 .iter()
                 .map(|name| (name.clone(), name.clone())),
         );
-        col = col.child(self.dropdown(
-            cx,
-            Dropdown::Font,
-            font_label,
-            font_items,
-            true,
-            |settings, value| settings.common.font_family = value.to_string(),
-        ));
+        col = col.child(
+            self.font_dropdown(cx, font_label, font_items, |settings, value| {
+                settings.common.font_family = value.to_string()
+            }),
+        );
         col = col.child(self.note(tr(
             &lang,
-            "Default follows the language font order; a custom font falls back to that order for missing glyphs. Flip digits keep the original Droid font.",
-            "「預設」依語言字體順序；自訂字型缺字時 fallback 到預設順序。翻頁數字維持原版 Droid 字體。",
+            "A custom font applies only to clock info text (date, temperature, location, weather), not to this settings window. Missing glyphs fall back to the default order; flip digits keep the original look.",
+            "自訂字型只套用時鐘資訊文字（日期、氣溫、地點、天氣資訊），不套用設定視窗。缺字時 fallback 到預設順序；翻頁數字維持原版外觀。",
         )));
         // 圖示切換：macOS 為 Dock/選單列，Windows 為系統匣圖示
         // （勾選顯示系統匣並隱藏工作列按鈕，原版 UseTrayIcon 語意；
@@ -2480,10 +2528,10 @@ impl Render for OptionsView {
             .size_full()
             .flex()
             .text_color(theme.text)
-            // App 預設字體：自訂字型優先，否則依語言 fallback
-            // 鏈（見 htchome-ui default_font）；設定頁即時跟隨
-            // draft，時鐘於套用後生效。
-            .font(default_font(&lang, &self.draft.common.font_family))
+            // 設定視窗一律 App 預設字體鏈（見 htchome-ui
+            // default_font），不套用自訂字型；自訂字型只套用
+            // 時鐘資訊文字（info_font），下拉選項另有預覽樣本。
+            .font(default_font(&lang, ""))
             .child(sidebar)
             .child(main)
     }

@@ -61,6 +61,145 @@ use htchome_core::settings::ClockSettings;
 use htchome_core::weather::{TemperatureScale, WeatherState, WindSpeedScale};
 use htchome_ui::Assets;
 
+/// 動畫 FPS 診斷（`HTCHOME_FPS_LOG=1` 輸出到 stderr，
+/// `HTCHOME_FPS_LOG=<path>` append 到檔案；未設定/0 時完全停用、
+/// 零成本）。記錄動畫期間每次 render 的幀間隔與元素樹建立耗時，
+/// 每 5 秒或動畫結束時輸出一行彙總：平均 FPS、p50/p95/p99/最大
+/// 幀間隔、>25ms 掉幀比例、build 平均/p95。render 間隔即 GPUI
+/// 幀節奏（display link 對齊後等於呈現節奏）。
+pub struct FrameStats {
+    /// None=停用；Some("")=stderr；Some(path)=append 檔案。
+    output: Option<String>,
+    intervals_ms: Vec<f32>,
+    builds_ms: Vec<f32>,
+    last: Option<Instant>,
+    window_start: Option<Instant>,
+    label: String,
+    kind: String,
+}
+
+impl FrameStats {
+    pub fn from_env() -> Self {
+        let output = match std::env::var("HTCHOME_FPS_LOG") {
+            Ok(v) if v == "1" || v.eq_ignore_ascii_case("true") => Some(String::new()),
+            Ok(v) if !v.is_empty() && v != "0" => Some(v),
+            _ => None,
+        };
+        Self {
+            output,
+            intervals_ms: Vec::new(),
+            builds_ms: Vec::new(),
+            last: None,
+            window_start: None,
+            label: String::new(),
+            kind: String::new(),
+        }
+    }
+
+    /// render 開始時呼叫；回傳 token 供 [`Self::end_frame`] 計 build 耗時。
+    pub fn begin_frame(&mut self, animating: bool, kind: &str, label: String) -> Option<Instant> {
+        self.output.as_ref()?;
+        if !animating {
+            self.flush("end");
+            self.last = None;
+            self.window_start = None;
+            return None;
+        }
+        let now = Instant::now();
+        if let Some(last) = self.last {
+            let gap_ms = now.duration_since(last).as_secs_f32() * 1000.0;
+            if gap_ms > 1000.0 {
+                // 與上一輪動畫間隔過久：先結算上一輪，不把空檔算進幀間隔。
+                self.flush("gap");
+                self.window_start = Some(now);
+            } else {
+                self.intervals_ms.push(gap_ms);
+            }
+        } else {
+            self.window_start = Some(now);
+        }
+        self.last = Some(now);
+        self.kind = kind.to_string();
+        self.label = label;
+        if let Some(start) = self.window_start
+            && now.duration_since(start) >= Duration::from_secs(5)
+        {
+            self.flush("5s");
+            self.window_start = Some(now);
+        }
+        Some(now)
+    }
+
+    pub fn end_frame(&mut self, token: Option<Instant>) {
+        if let Some(start) = token {
+            self.builds_ms.push(start.elapsed().as_secs_f32() * 1000.0);
+        }
+    }
+
+    fn flush(&mut self, reason: &str) {
+        if self.intervals_ms.len() < 10 {
+            self.intervals_ms.clear();
+            self.builds_ms.clear();
+            return;
+        }
+        let mut sorted = self.intervals_ms.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let span_ms: f32 = self.intervals_ms.iter().sum();
+        let avg_fps = self.intervals_ms.len() as f32 / (span_ms / 1000.0);
+        let dropped = self.intervals_ms.iter().filter(|&&ms| ms > 25.0).count();
+        let mut builds = self.builds_ms.clone();
+        builds.sort_by(|a, b| a.total_cmp(b));
+        let build_avg = if builds.is_empty() {
+            0.0
+        } else {
+            builds.iter().sum::<f32>() / builds.len() as f32
+        };
+        let line = format!(
+            "[fps] {} kind={} reason={} frames={} span_s={:.2} avg_fps={:.1} \
+             p50_ms={:.2} p95_ms={:.2} p99_ms={:.2} max_ms={:.2} \
+             dropped_gt25ms={} ({:.1}%) build_avg_ms={:.2} build_p95_ms={:.2}",
+            self.label,
+            self.kind,
+            reason,
+            self.intervals_ms.len() + 1,
+            span_ms / 1000.0,
+            avg_fps,
+            percentile(&sorted, 0.50),
+            percentile(&sorted, 0.95),
+            percentile(&sorted, 0.99),
+            sorted.last().copied().unwrap_or(0.0),
+            dropped,
+            dropped as f32 / self.intervals_ms.len() as f32 * 100.0,
+            build_avg,
+            percentile(&builds, 0.95),
+        );
+        match &self.output {
+            Some(path) if !path.is_empty() => {
+                use std::io::Write as _;
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                {
+                    let _ = writeln!(file, "{line}");
+                }
+            }
+            Some(_) => eprintln!("{line}"),
+            None => {}
+        }
+        self.intervals_ms.clear();
+        self.builds_ms.clear();
+    }
+}
+
+fn percentile(sorted: &[f32], q: f32) -> f32 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let index = ((sorted.len() - 1) as f32 * q).round() as usize;
+    sorted[index.min(sorted.len() - 1)]
+}
+
 /// 右鍵選單 Demo 項目（原版 Demo 子選單：Clouds / Lightning / Snow / Rain）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DemoWeather {
@@ -235,7 +374,7 @@ impl Flip {
 /// 不使用 GPUI `with_animation`：其動畫狀態以元素樹路徑為 key，祖先
 /// 元素 id 變化（例如 hover 透明度容器 generation 遞增）會讓動畫重啟，
 /// 造成舊值反覆整面顯示。改以 `Instant` 驅動佇列，render 時依目前
-/// 時間計算相位，配合 16ms frame ticker，靜止時穩定顯示目前值。
+/// 時間計算相位，配合 display link frame 請求，靜止時穩定顯示目前值。
 #[derive(Debug, Clone)]
 pub struct FlipTabState {
     /// 已完成翻頁、靜止顯示的值。
@@ -452,7 +591,7 @@ impl AnimState {
         self.minute_tab.observe_at(minute, now);
     }
 
-    /// 是否有翻頁進行中（供 view 的 16ms frame ticker 判斷是否重繪）。
+    /// 是否有翻頁進行中（供 view 判斷是否請求下一幀）。
     pub fn flip_playing(&mut self) -> bool {
         let now = Instant::now();
         self.hour_tab.is_flipping(now) | self.minute_tab.is_flipping(now)
@@ -507,7 +646,7 @@ impl AnimState {
         }
     }
 
-    /// 天氣動畫是否正在播放（供 view 的 frame ticker 判斷是否重繪）。
+    /// 天氣動畫是否正在播放（供 view 判斷是否請求下一幀）。
     pub fn fx_playing(&self, settings: &ClockSettings) -> bool {
         self.effective_state(settings).is_some()
     }
@@ -1047,7 +1186,7 @@ fn digit_half(
 }
 
 /// 渲染一個 FlipTab（含翻頁動畫）。相位由狀態機以目前時間計算
-/// （16ms ticker 重繪），不依賴 GPUI 動畫元素狀態，hover/選單等
+/// （display link 每幀重繪），不依賴 GPUI 動畫元素狀態，hover/選單等
 /// 祖先元素變化不會讓翻頁重啟或顯示錯誤值。
 pub fn flip_tab(
     tab: &mut FlipTabState,

@@ -46,7 +46,7 @@ Extensions/Weather/{MSN,OpenMeteo,Wttr} / WeatherFX；436 檔、129 個 .cs、59
 | 右鍵選單（Refresh / Pin / TopMost / Options / Close 等，逐 widget 見下） | 完成／待驗證 | Clock 原生 NSMenu；Weather/News/Photos 未做 |
 | 托盤圖示（UseTrayIcon，Win7 前預設；選單含 Widgets 子選單與 Close） | 進行中 | macOS menu bar status item + Widgets 子選單啟動兄弟 widget；左鍵點擊開選單（原版啟動視窗） |
 | 永遠置頂（TopMost） | 完成／待驗證 | NSWindow level 3 |
-| Pin（釘選桌面、不可拖） | 完成／待驗證 | 不可拖 + 桌面層級 + 所有 Space；原版僅防拖曳，macOS 版加桌面層級 |
+| Pin（釘選、不可拖） | 完成／待驗證 | 不可拖 + 所有 Space；層級維持 normal(0)，點選可浮到最上層（2026-12-19 修正，見下） |
 | 透明度（Opacity）、縮放（Scale）、位置記憶（Left/Top） | 完成／待驗證 | 內容座標同步縮放；透明度下限 0.05；位置超出螢幕置中，放大後 origin 夾回螢幕內。Widget size 範圍原版 20%–100%，應使用者要求上限放大為兩倍 200%（20%–200%，下限/預設不變；範圍定義在 htchome-core 共用層） |
 | 開機啟動（Autostart，Windows 登錄） | 完成／待驗證 | LaunchAgent plist（含 -c 參數），下次登入生效 |
 | 滑鼠進入/離開透明度動畫（MouseEnter/MouseLeave Storyboard） | 進行中 | FlipClock 0.3s 動畫容器；其他樣式直接切換 alpha |
@@ -60,12 +60,12 @@ Extensions/Weather/{MSN,OpenMeteo,Wttr} / WeatherFX；436 檔、129 個 .cs、59
 
 | 樣式 | 原版尺寸 | 狀態 | 備註 |
 |---|---|---|---|
-| FlipClock | 500x200（預報展開 500x292，原版 280） | 進行中／待驗證 | 翻頁狀態機照原版（初始小時翻一頁、分鐘翻兩頁；分鐘更新只翻分鐘、整點時分各翻一頁；Demo/Refresh/天氣更新不重翻，與原碼一致），Instant 驅動 + 16ms ticker，不用 GPUI with_animation（其元素 id 路徑 key 會因 hover 容器 generation 變化重啟動畫，造成舊值反覆整面顯示——2026-12-17 錄影跳動根因）；天氣動畫/音效單次播放；預報展開高度由 280 加至 292（內容總高 289，修正預報溫度列底部被裁切）；待使用者再錄影確認流暢度 |
+| FlipClock | 500x200（預報展開 500x292，原版 280） | 進行中／待驗證 | 翻頁狀態機照原版（初始小時翻一頁、分鐘翻兩頁；分鐘更新只翻分鐘、整點時分各翻一頁；Demo/Refresh/天氣更新不重翻，與原碼一致），Instant 驅動 + display link 幀請求（2026-12-19 起，見下），不用 GPUI with_animation（其元素 id 路徑 key 會因 hover 容器 generation 變化重啟動畫，造成舊值反覆整面顯示——2026-12-17 錄影跳動根因）；天氣動畫/音效單次播放；預報展開高度由 280 加至 292（內容總高 289，修正預報溫度列底部被裁切）；待使用者再錄影確認流暢度 |
 | ModernFlipClock | 500x300 | 進行中／待驗證 | 版面/預報 5 格對齊 XAML；翻頁共用 FlipClock 狀態機；天氣動畫 overlay 與 FlipClock 共用（單次播放，座標依視窗幾何換算），Demo 可見 |
 | WideFlipClock | 500x275 | 進行中／待驗證 | 同上（翻頁狀態機 + 天氣動畫 overlay 共用）；2026-12-18 修正：轉軸 divider 只給寬度時 GPUI 以 intrinsic 邏輯尺寸（171/2=85.5）繪製、只剩中段，改同時給寬高 112x2 + Fill 橫貫可見牌面（所有非 Sense4 翻頁樣式共用，am/pm 同步修正）；主玻璃圖上移 6（top35→29，分界約 98.6→92.6，偏離原版 XAML 的視覺調整）；預報玻璃圖 top 誤置 175（ForecastGrid 高100、圖高72，WPF 置中應為 189）修正為 189，與主面板間距約 20，預報列下移 6 至 186 |
 | Sense4FlipClock | 原版 500x200（展開 275）；Rust 版 400x292（展開 370） | 進行中／待驗證 | 依使用者要求以預覽圖（447x319）量測比例為準：牌 bbox 左 26..209、右 237..421（各約 185 寬）、y14..208（194 高）、間距 27、外緣 396；08 墨跡合寬 165=89.2% 牌寬、高 115=59.3% 牌高、左右邊距各 5.4%。換算資訊列寬 376（係數 0.949）：可見牌 175.7、間距 25.6、數字 pitch 82.9、墨跡 156.7x109.2。flip_bg 可見牌面實測 alpha>128 為 171x188/197x216（設計座標 112.0x123.6），design_scale=1.569 得可見牌 175.7x194.0、數字格 82.9、圖高 114.9，墨跡佔牌寬 89.2%（前版誤估可見牌 120.3 寬、ds=1.46，實際可見牌僅 163.5，墨跡佔 95.7%，使用者回報數字過大，已修正）；牌可見外緣 12..388 與資訊列對齊。資訊列同寬黑列 top218、高66，天氣圖示 162（使用者要求 116→130 後再放大約 25%，中心 (200,212)；資產可見邊界月亮 139x147/256、太陽 181x191/256，可見寬月亮約 88、太陽約 115，不遮日期/溫度；FlipClock 110→138、Modern 120→150、Wide 170→212 同步 +25% 保持中心），子元素固定 top/line-height 全部落在列內（前版 flex 累積預設行高使高低溫被擠到列下方裁切，已修正並加幾何測試），高低溫橫式，預報同寬黑列；翻頁共用狀態機；天氣動畫 overlay 覆蓋全視窗；待目視確認 |
 | FlipClockNoWeather | 300x156（原版 300x180） | 進行中／待驗證 | 無天氣/日期（原版即無）；翻頁共用狀態機；轉軸修正同 Wide（共用 flip_tab）；玻璃圖 base_default 同步上移 6（top35→29，分界約 82→76）。2026-12-18 使用者截圖：底板下方多空白與預覽圖不同——根因為 image_at 未約束 wrapper 尺寸，Windows 上 img 依資產長寬比（452x272）決定高度，玻璃圖向下溢出底板；image_at 改 wrapper 明確寬高+overflow_hidden 裁切（所有樣式共用），視窗高 180→156 去除底板下方透明空白（刻意偏離原版） |
-| Sense4WideFlipClock | 新增樣式（原版無）660x223（預報展開 660x301） | 進行中／待驗證 | 使用者新增：Sense4FlipClock 的寬版，版面關係如 FlipClock→WideFlipClock。上半部依使用者 Sense 寬版參考圖（Budapest 1277x486，牌約 262x290）嚴格換算：牌面維持 Sense4 尺寸（可見牌 23..400、y5..199），底板左露 17（9.7% 牌寬，參考圖 26/262=9.9%），突出黑色面板上緣 39（20.1% 牌高，面板 6..648 x 44..215，高 171），牌底到面板底 16（8.2% 牌高，去除下半部空白），面板取消玻璃效果改黑色漸層（上深下略淺，GPUI linear_gradient）；右側資訊區 x418（分鐘牌右緣間距 18）日期 top63（既有日期格式）/大溫度 46 top96+上標單位/高低溫在大溫度右側偏下 top124（緊湊格式）/地點 22 top154/狀況 17 top182，風速濕度併入狀況行右側（參考圖無此列）；天氣圖示 160 中心 (590,104) 靠右、不遮溫度；左下日期移除。五天預報全寬列上移至 219..293（與面板底間距 4）底色同步黑色漸層；翻頁/天氣動畫 overlay/覆寫位置名稱/預報展開收合/Widget Size 共用既有機制；樣式列舉、設定持久化、設定頁選擇（預覽圖為英文介面實拍 sense4wideflipclock_preview.png）、右鍵選單與 menu bar 切換已接入 |
+| Sense4WideFlipClock | 新增樣式（原版無）744x223（預報展開 744x301；2026-12-19 底框加寬 84） | 進行中／待驗證 | 使用者新增：Sense4FlipClock 的寬版，版面關係如 FlipClock→WideFlipClock。上半部依使用者 Sense 寬版參考圖（Budapest 1277x486，牌約 262x290）嚴格換算：牌面維持 Sense4 尺寸（可見牌 23..400、y5..199），底板左露 17（9.7% 牌寬，參考圖 26/262=9.9%），突出黑色面板上緣 39（20.1% 牌高，面板 6..732 x 44..215，高 171），牌底到面板底 16（8.2% 牌高，去除下半部空白），面板取消玻璃效果改黑色漸層（上深下略淺，GPUI linear_gradient）；右側資訊區 x418（分鐘牌右緣間距 18）日期 top63（既有日期格式）/大溫度 46 top96+上標單位/高低溫在大溫度右側偏下 top124（緊湊格式）/地點 22 top154/狀況 17 top182，風速濕度併入狀況行右側（參考圖無此列）；天氣圖示 160 中心 (674,104) 靠右、不遮溫度；2026-12-19 使用者截圖日期「12月19日, 週六」之「六」被圖示遮擋（日期寬約 114、右緣 532，圖示在日期列 alpha 可見左緣最左約 510），底框由 660 加寬 84 至 744（面板/預報列 642→726、圖示中心 590→674、高低溫左 516→600、視窗 756→840），加寬後圖示可見左緣最左約 594，繁中日期間距約 62、英文預設「Wed, 31 December」寬約 163 右緣 581 亦完整，超長格式日期最大寬 176 省略號截斷；幾何測試斷言日期右緣+間距 <= 圖示盒左緣，scale 0.9/1.0/2.0 與預報開合截圖驗證（~/workspace/htchome-shots/sense4wide-wide-*.png）；左下日期移除。五天預報全寬列上移至 219..293（與面板底間距 4）底色同步黑色漸層；翻頁/天氣動畫 overlay/覆寫位置名稱/預報展開收合/Widget Size 共用既有機制；樣式列舉、設定持久化、設定頁選擇（預覽圖為英文介面實拍 sense4wideflipclock_preview.png）、右鍵選單與 menu bar 切換已接入 |
 | AnalogClockBig | 300x300 | 進行中／待驗證 | 指針預旋轉、day/night 底、名稱膠囊；無 LoadAnim |
 | AnalogClockSmall | 220x220 | 進行中／待驗證 | 同上 |
 | DualClock | 422x200 | 進行中／待驗證 | 雙時區（含 Windows 時區 id）、雙名稱恆顯示 |
@@ -147,7 +147,7 @@ Extensions/Weather/{MSN,OpenMeteo,Wttr} / WeatherFX；436 檔、129 個 .cs、59
 5. 字型：FlipClock 用 Droid Sans，其他樣式用 Droid Sans Mono Light（XAML 指定），兩者不一致保留。
 6. Options 滑桿為分段點擊、下拉為展開清單、時區為 40 個 IANA（原版 Windows 時區清單；Dual/Analog 另接受 Windows 時區 id）；介面字串內建繁體中文（台灣）翻譯（Options 全部、右鍵選單、menu bar、托盤選單、About/Extras/提示訊息；zh-* 語言用繁中、術語對齊 macOS 繁中版，如一般/外觀/設定/重新整理；其他語言維持英文），共用框架在 htchome-ui::settings_ui 供其他 widget Options 共用；Aero/Proxy/軟體渲染無 macOS 對應。
 7. 更新檢查無伺服器（Check now 明說無法檢查）；Extras 安裝至 Application Support（原版程式目錄），供應商/動畫擴充動態載入未做。
-8. Pin 加桌面層級（原版僅防拖曳）；透明度下限 0.05；menu bar 圖示左鍵開選單（原版啟動視窗）；搜尋結果溫度僅 MSN/Wttr 有（OpenMeteo 無）。
+8. Pin 不可拖 + 所有 Space（原版僅防拖曳；2026-12-19 移除桌面層級，見下）；透明度下限 0.05；menu bar 圖示左鍵開選單（原版啟動視窗）；搜尋結果溫度僅 MSN/Wttr 有（OpenMeteo 無）。
 9. Weather / News / Photos 僅骨架佔位畫面。
 10. 打包 .app 未簽章/未公證；圖示由原 .ico 轉 .icns；binary 因嵌入音效/資產約 33–35MB（Universal 68MB）。
 11. 介面視覺是否與原版一模一樣，待使用者實機目視確認（SSH 無法截圖）。
@@ -182,7 +182,7 @@ Extensions/Weather/{MSN,OpenMeteo,Wttr} / WeatherFX；436 檔、129 個 .cs、59
   時鐘本體無邊框（移除 WS_CAPTION/WS_SYSMENU/WS_THICKFRAME 改
   WS_POPUP、DWM 邊框色 none/不圓角；設定頁保留正常外框）。
   Sense4WideFlipClock 視窗加左/右各 48、下方 32 透明留空
-  （756x255、預報展開 756x333），內容尺寸/相對位置不變，天氣
+  （840x255、預報展開 840x333），內容尺寸/相對位置不變，天氣
   圖示與動畫不被視窗邊緣裁切（切換後視窗位置一次性右移 48）。
 - macOS Dock 隱藏：use_tray_icon 時 activation policy Accessory
   （lsappinfo type=UIElement 實測），選單列圖示常駐且選單含
@@ -219,7 +219,7 @@ Extensions/Weather/{MSN,OpenMeteo,Wttr} / WeatherFX；436 檔、129 個 .cs、59
   size_full/ObjectFit::Fill（所有樣式受益），牌面緊貼底板下緣
   如預覽圖。
 - Sense4WideFlipClock 設定預覽圖改英文介面實際畫面擷取
-  （assets/previews/sense4wideflipclock_preview.png，507x231
+  （assets/previews/sense4wideflipclock_preview.png，507x205，2026-12-19 底框加寬後以英文畫面重拍
   白底；HTCHOME_CAPTURE_PNG 以 GPUI render_to_image 輸出主視窗，
   HTCHOME_CAPTURE_OPTIONS_PNG 輸出設定視窗，驗證用環境變數）。
 - App 預設字體依語言 fallback 鏈（htchome-ui default_font，
@@ -234,8 +234,8 @@ Extensions/Weather/{MSN,OpenMeteo,Wttr} / WeatherFX；436 檔、129 個 .cs、59
 - 設定→一般→外觀新增「字型 / Font」下拉選單：第一項「預設 /
   Default」（上述依語言順序），其餘列舉系統已安裝字型 family
   （GPUI all_font_names，去重排序，清單可捲動且滾輪不連動頁面）。
-  選自訂字型後 App 預設字體改該字型、缺字 fallback 預設鏈；
-  設定頁即時預覽、套用後時鐘生效。持久化欄位
+  選自訂字型後套用時鐘資訊文字、缺字 fallback 預設鏈
+  （2026-12-19 起不套用設定視窗，見下）。持久化欄位
   common.font_family（空字串 = 預設，舊設定檔相容）。
 
 - 一鍵封裝（2026-12-18 新增）：`scripts/build-release.sh` 在 Mac
@@ -298,3 +298,50 @@ Extensions/Weather/{MSN,OpenMeteo,Wttr} / WeatherFX；436 檔、129 個 .cs、59
   `C:\ProgramData\ssh\administrators_authorized_keys`
   （TGi 為管理員），Mac→VM 免密登入已驗證。未驗證：實體 x64
   Windows 機、SmartScreen（未簽章）、Weather/News/Photos 骨架。
+
+## 2026-12-19 macOS 三項修正（FPS / 點擊浮起 / 字型範圍）
+
+- 動畫 FPS：新增診斷 `HTCHOME_FPS_LOG=1`（stderr）或
+  `HTCHOME_FPS_LOG=<path>`（append 檔案；未設定零成本），記錄
+  動畫期間 render 幀間隔與元素樹 build 耗時，每 5 秒/動畫結束
+  輸出平均 FPS、p50/p95/p99/max、>25ms 掉幀比例。量測環境：
+  Mac Studio、顯示器 G34WQC 3440x1440@144Hz（鏡像第二台
+  100Hz）、release build、隔離 config、Sense4Wide + Rain Demo。
+  修正前（16ms sleep ticker）：scale 0.90 平均 53.3/53.7 FPS、
+  scale 2.00 平均 53.1/53.4 FPS，p50 幀間隔 20.82ms（恰為
+  144Hz 的 3 個 vsync），build 平均僅 0.13–0.15ms——瓶頸不是
+  渲染成本，而是 sleep ticker 與 vsync 錯位使 GPUI 幀節奏被
+  量化到 3 個 vsync。改為 render 時 `request_animation_frame()`
+  對齊 GPUI CADisplayLink（動畫中才鏈式請求、靜止不空轉；
+  分鐘/整點翻頁在 observe_time/flip_time 後判斷以啟動幀鏈）後：
+  scale 0.90 平均 126.8–131.6 FPS、scale 2.00 平均
+  136.4–138.3 FPS、p50 6.95ms（144Hz）、p95 約 13.9ms、
+  掉幀（>25ms）0–0.5%；FlipClock + HTCHOME_FLIP_DEMO（每秒
+  翻頁）+ Rain Demo 平均 115.7–119.6 FPS；啟動翻頁單獨
+  127.7 FPS。皆遠高於 60 FPS 目標。主觀流暢度待使用者實測。
+- 點擊浮起：根因 Pin 時 NSWindow level=-1（桌面層級，低於
+  一般視窗），點選無法蓋過其他視窗（使用者設定 pin=true、
+  top_most=false、隱藏 Dock；CGWindowList 實測舊版主視窗
+  layer=-1）。修正：Pin 回歸原版語意僅禁止拖曳（+ 所有 Space
+  collection behavior），level 維持 normal(0)；TopMost 仍
+  floating(3)。另左/右鍵按下時 `bring_to_front`：NSApp
+  activateIgnoringOtherApps + makeKeyAndOrderFront（Accessory
+  app 點選不一定啟動）。新版 CGWindowList 實測 layer=0 且為
+  一般視窗最上層；SSH 合成點擊（CGEventPost）無效（權限），
+  實際點選浮起待使用者實測。Windows 點選自然浮起，不變。
+- 字型範圍與預覽：自訂字型只套用時鐘資訊文字（日期、氣溫/
+  高低溫/預報列、地點、天氣狀況/濕度/風速，含 DualClock
+  城市名/溫度、Analog 日期/時鐘名稱；htchome-ui `info_font`，
+  各樣式 root 套用），設定視窗全部文字回預設字型鏈；「預設」
+  時資訊文字維持 Droid Sans / Droid Sans Mono Light、缺字
+  fallback 預設鏈；翻頁數字為圖片不受影響。字型下拉每項右側
+  附該字型渲染的預覽樣本「AaBb 123 21° 字型預覽」（名稱與
+  一般文字維持預設字型；「預設」項以預設鏈渲染；缺字 fallback
+  不顯示豆腐；滾輪 stop_propagation 保留）。系統字型 249
+  family，樣本短且 GPUI 快取 text layout，開啟清單截圖驗證
+  無卡頓跡象（Georgia 隔離設定：時鐘資訊文字換 Georgia、
+  繁中 fallback 蘋方-繁，設定視窗維持預設字型，下拉預覽各
+  字型可辨；截圖 ~/workspace/htchome-shots/font-*.png）。
+  字型邏輯為共用程式碼，Windows 下次打包自動生效。
+- 測試：Mac clock 39 + core 21 + ui 3（新增 info_font 測試），
+  clippy 0 警告、fmt 通過。

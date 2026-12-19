@@ -82,6 +82,7 @@ struct FlipClockView {
     weather_error: Option<String>,
     anim: animation::AnimState,
     hovered: bool,
+    frame_stats: animation::FrameStats,
     last_refresh_generation: u64,
     last_demo_generation: u64,
     last_show_forecast: bool,
@@ -136,26 +137,14 @@ impl FlipClockView {
         })
         .detach();
 
-        // 動畫 frame ticker：翻頁或天氣動畫播放期間每 16ms（約 60fps）
-        // 重繪，動畫相位皆以 render 時間計算；未播放時不 notify。
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                let alive = this.update(cx, |view, cx| {
-                    let settings = view.shared.read(cx).settings.clone();
-                    if view.anim.fx_playing(&settings) || view.anim.flip_playing() {
-                        cx.notify();
-                    }
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-
+        // 動畫幀驅動：render 時若翻頁/天氣動畫播放中，以
+        // window.request_animation_frame() 請求下一幀（GPUI 以
+        // CADisplayLink 對齊 vsync）。前版 16ms sleep ticker 與
+        // 144Hz 顯示器錯位，實測幀間隔被量化為 3 個 vsync
+        // （20.82ms、約 53fps，見 PARITY.md）；改 display link 後
+        // 每個 vsync 都可出幀。動畫起始由每秒 timer / 設定觀察 /
+        // Demo 的 notify 觸發首幀，之後 render 自行鏈式請求，
+        // 靜止時不請求、不空轉。
         // 設定變更（Options 套用 / 選單切換 / Demo / Refresh）即時反應。
         // 透明度由動畫容器處理，此處套用視窗行為時不設 NSWindow alpha。
         cx.observe_in(&shared, window, |this, shared, window, cx| {
@@ -212,6 +201,7 @@ impl FlipClockView {
             weather_error: None,
             anim,
             hovered: false,
+            frame_stats: animation::FrameStats::from_env(),
             last_refresh_generation: 0,
             last_demo_generation,
             last_show_forecast: settings.show_forecast,
@@ -467,13 +457,34 @@ fn fetch_weather(settings: &ClockSettings) -> Result<WeatherData, String> {
 }
 
 impl Render for FlipClockView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = self.shared.read(cx).settings.clone();
         let scale = clamp_scale(settings.common.scale) as f32;
         let now = display_now(&settings);
         let (hour, is_pm) = animation::display_hour(now.hour(), settings.time_format);
         let minute = now.minute();
         self.anim.observe_time(hour, minute);
+        // observe_time 可能在本幀啟動翻頁（分鐘/整點變更），
+        // 故動畫判斷與下一幀請求須在其後，否則翻頁鏈不會啟動。
+        let (fps_token, animating) = {
+            let flip = self.anim.flip_playing();
+            let fx = self.anim.fx_playing(&settings);
+            let kind = match (flip, fx) {
+                (true, true) => "flip+fx",
+                (true, false) => "flip",
+                (false, true) => "fx",
+                (false, false) => "idle",
+            };
+            let token = self.frame_stats.begin_frame(
+                flip || fx,
+                kind,
+                format!("FlipClock scale={:.2}", settings.common.scale),
+            );
+            (token, flip || fx)
+        };
+        if animating {
+            window.request_animation_frame();
+        }
         // 日期套用 DateFormat 設定（原版 DateTime.ToString(DateFormat)）。
         let date_label =
             animation::format_date(now, &settings.date_format, &settings.common.language);
@@ -743,17 +754,24 @@ impl Render for FlipClockView {
 
         let shared_menu = self.shared.clone();
         let shared_hover = self.shared.clone();
-        div()
+        let root = div()
             .id("flip-clock-root")
             .size_full()
             .relative()
             .flex()
             .justify_center()
             .pt(px(15.0 * scale))
-            .font_family("Droid Sans")
+            // 資訊文字（日期/氣溫/地點/天氣等）套自訂字型，
+            // 預設維持 Droid Sans；翻頁數字為圖片不受影響。
+            .font(htchome_ui::settings_ui::info_font(
+                &settings.common.language,
+                &settings.common.font_family,
+                "Droid Sans",
+            ))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _event, window, cx| {
+                    crate::platform::bring_to_front(window);
                     if !this.shared.read(cx).settings.common.pin {
                         crate::platform::start_window_move(window);
                     }
@@ -763,6 +781,7 @@ impl Render for FlipClockView {
                 MouseButton::Right,
                 cx.listener(
                     move |_this: &mut Self, event: &gpui::MouseDownEvent, window, cx| {
+                        crate::platform::bring_to_front(window);
                         let settings = shared_menu.read(cx).settings.clone();
                         pop_up_context_menu(window, &settings, event.position);
                     },
@@ -783,7 +802,9 @@ impl Render for FlipClockView {
             }))
             .child(animation::hover_opacity_container(
                 &self.anim, &settings, content,
-            ))
+            ));
+        self.frame_stats.end_frame(fps_token);
+        root
     }
 }
 
@@ -843,8 +864,8 @@ fn main_window_bounds(settings: &ClockSettings, cx: &App) -> Bounds<gpui::Pixels
 /// 主視窗 root view 包裝：open_window 的 root 型別固定，
 /// 以 AnyView 承載各樣式 view（FlipClock / 其他 8 種樣式）。
 /// root 套 App 預設字體 fallback 鏈（依語言，見 htchome-ui
-/// default_font），時鐘本體文字繼承；翻頁數字另行指定 Droid
-/// 專用字體、不受影響。
+/// default_font，不含自訂字型）；時鐘資訊文字由各樣式 root
+/// 以 info_font 套用自訂字型，翻頁數字為圖片、不受影響。
 struct ClockRootView {
     view: gpui::AnyView,
     shared: Entity<SharedState>,
@@ -855,10 +876,7 @@ impl Render for ClockRootView {
         let common = self.shared.read(cx).settings.common.clone();
         div()
             .size_full()
-            .font(htchome_ui::settings_ui::default_font(
-                &common.language,
-                &common.font_family,
-            ))
+            .font(htchome_ui::settings_ui::default_font(&common.language, ""))
             .child(self.view.clone())
     }
 }

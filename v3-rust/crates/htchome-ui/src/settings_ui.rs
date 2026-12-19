@@ -59,9 +59,8 @@ pub const IS_WINDOWS: bool = cfg!(target_os = "windows");
 /// Windows 無此二者，繁中依序落到（若有安裝）Sarasa Gothic UI TC、
 /// 否則 Microsoft JhengHei UI，拉丁落到 Segoe UI。鏈尾 "Sans" 為
 /// 通用名，平台無此 family 時 GPUI 再以系統字體補缺字。
-/// 套用範圍：時鐘本體文字、設定頁等 App 預設字體；翻頁數字等
-/// 原版專用字體（Droid Sans / Droid Sans Mono，內嵌資產）另行
-/// 指定、不受此鏈影響；原生選單（macOS NSMenu、Windows
+/// 套用範圍：設定頁與 App 一般文字（自訂字型不套用設定頁，
+/// 見 [`info_font`]）；原生選單（macOS NSMenu、Windows
 /// TrackPopupMenu）由系統繪製、使用系統字體，無法套用。
 pub fn default_font_chain(language: &str) -> &'static [&'static str] {
     if is_zh(language) {
@@ -100,6 +99,33 @@ pub fn default_font(language: &str, custom: &str) -> Font {
             )),
             ..Font::default()
         }
+    }
+}
+
+/// 時鐘資訊文字字型（日期、氣溫/高低溫/預報、地點、天氣狀況/
+/// 濕度/風速、DualClock 城市名/溫度、Analog 日期/時鐘名稱等；
+/// 翻頁數字為圖片資產，不受影響）。
+///
+/// 自訂字型（設定「字型」下拉）只套用此範圍，不套用設定視窗
+/// （使用者 2026-12-19 指定）。`custom` 非空時以該 family 為主、
+/// 缺字 fallback 完整預設鏈；空字串（「預設」）維持原版樣式
+/// 專用字體 `default_family`（FlipClock 用 Droid Sans、其他
+/// 樣式用 Droid Sans Mono），缺字同樣 fallback 預設鏈（繁中
+/// 文字因此以蘋方-繁等顯示，與前版一致）。
+pub fn info_font(language: &str, custom: &str, default_family: &str) -> Font {
+    let chain = default_font_chain(language);
+    let custom = custom.trim();
+    let family = if custom.is_empty() {
+        default_family
+    } else {
+        custom
+    };
+    Font {
+        family: family.to_string().into(),
+        fallbacks: Some(FontFallbacks::from_fonts(
+            chain.iter().map(|name| name.to_string()).collect(),
+        )),
+        ..Font::default()
     }
 }
 
@@ -363,5 +389,31 @@ mod tests {
             default_font("en-US", "  ").family.as_ref(),
             "Helvetica Neue"
         );
+    }
+
+    #[test]
+    fn info_font_custom_only_for_clock_info() {
+        // 預設：維持樣式專用 Droid，繁中缺字 fallback 預設鏈。
+        let default = info_font("zh-TW", "", "Droid Sans Mono");
+        assert_eq!(default.family.as_ref(), "Droid Sans Mono");
+        assert_eq!(
+            default.fallbacks.as_ref().unwrap().fallback_list(),
+            [
+                "PingFang TC",
+                "Sarasa Gothic UI TC",
+                "Microsoft JhengHei UI",
+                "Noto Sans CJK TC",
+                "Sans",
+            ]
+        );
+        // 自訂：該 family 為主，缺字 fallback 完整預設鏈（不顯示豆腐）。
+        let custom = info_font("zh-TW", "Georgia", "Droid Sans");
+        assert_eq!(custom.family.as_ref(), "Georgia");
+        assert_eq!(
+            custom.fallbacks.as_ref().unwrap().fallback_list()[0],
+            "PingFang TC"
+        );
+        // 設定頁字型不跟隨自訂：default_font 空自訂永遠是預設鏈。
+        assert_eq!(default_font("zh-TW", "").family.as_ref(), "PingFang TC");
     }
 }

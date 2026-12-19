@@ -14,7 +14,7 @@
 //! - Menu bar status item（原版 tray icon + 選單：Close、Widgets 子選單）。
 //!
 //! 與原版的刻意差異（macOS 等效設計，見回報）：
-//! - Pin 原版僅禁止拖曳；macOS 版另加桌面層級（level -1、所有 Space 顯示、
+//! - Pin 原版僅禁止拖曳；macOS 版另加所有 Space 顯示、
 //!   Exposé 不移動），TopMost 開啟時層級以 TopMost 為準。
 //! - ShowTaskbarIcon（`!UseTrayIcon`）對應 Dock 圖示顯示/隱藏
 //!   （NSApplication activation policy Regular/Accessory）。
@@ -396,18 +396,29 @@ pub fn effective_opacity(settings: &ClockSettings, hovered: bool) -> f64 {
     }
 }
 
-/// 視窗層級：TopMost → floating(3)；Pin → 桌面層級(-1，低於一般視窗)；
-/// 其餘 → normal(0)。
+/// 視窗層級：TopMost → floating(3)；其餘（含 Pin）→ normal(0)。
+/// Pin 僅禁止拖曳（原版語意），不再降為桌面層級(-1)：前版 Pin 時
+/// level=-1 低於一般視窗，點選時鐘無法浮到其他視窗之上
+/// （使用者 2026-12-19 回報；其設定 pin=true、top_most=false）。
+/// Pin 的所有 Space 顯示/Exposé 不移動由 collection behavior 處理，
+/// 與層級無關。點擊浮起見 [`bring_to_front`]。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn window_level(settings: &ClockSettings) -> i64 {
-    if settings.common.top_most {
-        3
-    } else if settings.common.pin {
-        -1
-    } else {
-        0
-    }
+    if settings.common.top_most { 3 } else { 0 }
 }
+
+/// 點選主視窗時啟動 app 並把視窗帶到最前面（同層級視窗之首）。
+/// Accessory（隱藏 Dock）app 點選視窗時系統不一定啟動 app，
+/// 故主動 activate + makeKeyAndOrderFront；TopMost 時 level=3
+/// 本就在一般視窗之上，此呼叫只確保 key 狀態。Windows 點選
+/// 自然浮起，無需處理。
+#[cfg(target_os = "macos")]
+pub fn bring_to_front(window: &Window) {
+    macos::bring_to_front(window);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn bring_to_front(_window: &Window) {}
 
 /// 套用主視窗共通行為：置頂/Pin 層級、透明度、不可拖曳（Pin）、
 /// 隱藏 traffic light、無陰影。開啟視窗後、設定變更後、hover 變更時呼叫。
@@ -911,6 +922,24 @@ mod macos {
                     let _: () = msg_send![button, setHidden: true];
                 }
             }
+        }
+    }
+
+    pub fn bring_to_front(window: &Window) {
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+        let Some(ns_window) = ns_window(window) else {
+            return;
+        };
+        // SAFETY: 主執行緒 AppKit 呼叫；sharedApplication 與
+        // ns_window 皆有效。activateIgnoringOtherApps 在
+        // Accessory policy 下也能啟動 app（macOS 14+ 的
+        // activate() 對 accessory app 效果較弱，故用此 API）。
+        unsafe {
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            let _: () = msg_send![app, activateIgnoringOtherApps: true];
+            let _: () = msg_send![ns_window, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
         }
     }
 
@@ -1422,7 +1451,8 @@ mod tests {
         let mut settings = ClockSettings::default();
         assert_eq!(window_level(&settings), 0);
         settings.common.pin = true;
-        assert_eq!(window_level(&settings), -1);
+        // Pin 僅拖曳鎖定，層級維持 normal，點選才能浮到最上層。
+        assert_eq!(window_level(&settings), 0);
         settings.common.top_most = true;
         assert_eq!(window_level(&settings), 3);
         settings.common.opacity = 0.0;

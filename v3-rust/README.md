@@ -156,6 +156,14 @@ Windows API。時鐘本體無邊框、release 啟動無終端機視窗
 CREATE_NO_WINDOW）。macOS 可隱藏 Dock 圖示常駐選單列
 （設定→一般→外觀關閉「在 Dock 中顯示圖示」）。
 
+Clock 其他行為（2026-12-19）：翻頁/天氣動畫以 display link
+對齊螢幕更新率出幀（144Hz 螢幕實測約 115–138 FPS；診斷可設
+`HTCHOME_FPS_LOG=1` 輸出幀統計到 stderr，或設為檔案路徑
+append）；Pin 僅禁止拖曳，點選時鐘會浮到其他視窗之上
+（永遠置頂開啟時維持最上層）；設定→一般→外觀的自訂字型只
+套用時鐘資訊文字（日期、氣溫、地點、天氣資訊等），不套用
+設定視窗，下拉選單每項附該字型的預覽樣本。
+
 ## 授權
 
 Apache License 2.0（與原專案相同），見 [LICENSE](LICENSE)；

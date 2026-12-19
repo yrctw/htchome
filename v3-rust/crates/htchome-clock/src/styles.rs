@@ -53,8 +53,8 @@ use htchome_core::weather::{LocationData, TemperatureScale, WeatherData, WindSpe
 use htchome_ui::Assets;
 
 use crate::animation::{
-    AnimState, DemoWeather, FlipTabState, flip_tab_scaled as animated_flip_tab, initial_flip_tabs,
-    weather_fx_overlay_in, weather_state_for_sky_code,
+    AnimState, DemoWeather, FlipTabState, FrameStats, flip_tab_scaled as animated_flip_tab,
+    initial_flip_tabs, weather_fx_overlay_in, weather_state_for_sky_code,
 };
 use crate::platform::{DemoKind, SharedState, apply_main_window_behavior, pop_up_context_menu};
 
@@ -96,12 +96,17 @@ pub fn style_window_size(style: ClockStyle, show_forecast: bool) -> (f32, f32) {
         // 視窗 400 寬、收合 292、預報展開 370（偏離原版 500x200/275）。
         ClockStyle::Sense4FlipClock => (400.0, if show_forecast { 370.0 } else { 292.0 }),
         // Sense4Wide（新增）：Sense4 牌面尺寸不變、面板向右展開
-        // 天氣區，內容寬 660；依 Budapest 參考圖收緊高度（面板底
+        // 天氣區，內容寬 744（2026-12-19 由 660 加寬 84：日期
+        // 「12月19日, 週六」寬約 114、右緣 532，原圖示在日期列
+        // 可見左緣最左約 510 而遮字；加寬後最左約 594，繁中
+        // 日期留間距約 62、英文預設「Wed, 31 December」以
+        // Droid Sans Mono 寬約 163、右緣 581 亦完整顯示）；
+        // 依 Budapest 參考圖收緊高度（面板底
         // 215，內容收合 223、預報展開 301）。視窗另加左/右
         // 各 48、下方 32 透明留空（內容相對位置不變），避免
         // 天氣圖示與天氣動畫在視窗邊緣被裁切。
         ClockStyle::Sense4WideFlipClock => (
-            660.0 + SENSE4_WIDE_PAD_X * 2.0,
+            744.0 + SENSE4_WIDE_PAD_X * 2.0,
             if show_forecast { 301.0 } else { 223.0 } + SENSE4_WIDE_PAD_BOTTOM,
         ),
         // NoWeather：原版視窗 300x180（Grid Margin 0,35,0,40），
@@ -605,6 +610,7 @@ pub struct StyledClockView {
     hour_tab: FlipTabState,
     minute_tab: FlipTabState,
     weather_cache_path: PathBuf,
+    frame_stats: FrameStats,
     /// 關閉時儲存天氣快取（與 FlipClockView 相同，原版存 Clock.Weather.data）。
     _release_sub: Subscription,
 }
@@ -632,28 +638,9 @@ impl StyledClockView {
         })
         .detach();
 
-        // 動畫 frame ticker：翻頁或天氣動畫期間每 16ms（約 60fps）重繪。
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                let alive = this.update(cx, |view, cx| {
-                    let now = std::time::Instant::now();
-                    if view.hour_tab.is_flipping(now)
-                        || view.minute_tab.is_flipping(now)
-                        || view.fx.fx_playing(&view.settings)
-                    {
-                        cx.notify();
-                    }
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-
+        // 動畫幀驅動同 FlipClockView：render 時以
+        // request_animation_frame 對齊 display link/vsync，
+        // 取代 16ms sleep ticker（144Hz 下實測僅約 53fps）。
         // 設定變更（Options 套用 / 選單切換 / Refresh）即時反應：
         // 同步設定副本、套用視窗行為（層級/透明度/Pin），
         // Refresh 世代變化時重新抓天氣。
@@ -754,6 +741,7 @@ impl StyledClockView {
             hour_tab,
             minute_tab,
             weather_cache_path,
+            frame_stats: FrameStats::from_env(),
             _release_sub: release_sub,
             weather: cached_weather,
             weather_error: None,
@@ -1218,11 +1206,19 @@ impl StyledClockView {
             .id("styled-clock-root")
             .relative()
             .size_full()
-            .font_family("Droid Sans Mono")
+            // 資訊文字（日期/氣溫/地點/天氣/Dual 城市名/Analog
+            // 日期等）套自訂字型，預設維持 Droid Sans Mono Light；
+            // 翻頁數字為圖片不受影響。
+            .font(htchome_ui::settings_ui::info_font(
+                &self.settings.common.language,
+                &self.settings.common.font_family,
+                "Droid Sans Mono",
+            ))
             .font_weight(FontWeight::LIGHT)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _event, window, cx| {
+                    crate::platform::bring_to_front(window);
                     if !this.shared.read(cx).settings.common.pin {
                         crate::platform::start_window_move(window);
                     }
@@ -1232,6 +1228,7 @@ impl StyledClockView {
                 MouseButton::Right,
                 cx.listener(
                     move |_this: &mut Self, event: &gpui::MouseDownEvent, window, cx| {
+                        crate::platform::bring_to_front(window);
                         let settings = shared_menu.read(cx).settings.clone();
                         pop_up_context_menu(window, &settings, event.position);
                     },
@@ -1972,7 +1969,7 @@ impl StyledClockView {
         root.child(self.weather_overlay(400.0, height))
     }
 
-    /// Sense4WideFlipClock（新增樣式，660x223、預報展開 660x301）：
+    /// Sense4WideFlipClock（新增樣式，744x223、預報展開 744x301）：
     /// Sense4FlipClock 的寬版，版面關係如 FlipClock -> WideFlipClock；
     /// 上半部依使用者 Sense 寬版參考圖（Budapest，1277x486 照片，
     /// 牌面量測約 262x290、含傾斜校正）嚴格換算（牌高 194）：
@@ -1988,21 +1985,29 @@ impl StyledClockView {
     /// 47% -> top96、高低溫在大溫度右側偏下 top124、地點
     /// 77% -> top154、狀況 91% -> top182。風速/濕度列併入
     /// 狀況行右側（參考圖無此列，不再佔下半部高度）。
-    /// 圖示 160、中心 (590,104)：太陽可見約 113x119
-    /// （533..647，右緣貼面板右緣 648、上緣約 45 與面板頂
-    /// 齊）、月亮可見約 87x92（547..634）；大溫度估計右緣
-    /// 約 512 < 太陽可見左緣 533，不遮溫度。
+    /// 圖示 160、中心 (674,104)（2026-12-19 底框加寬 84，
+    /// 面板 6..732）：太陽可見約 113x119（617..731，右緣貼
+    /// 面板右緣 732、上緣約 45 與面板頂齊）、月亮可見約
+    /// 87x92（631..718）；大溫度估計右緣約 512 < 太陽可見
+    /// 左緣 617，不遮溫度。日期列（y63..83）圖示可見左緣
+    /// 依資產 alpha 量測最左約 594（原 510），繁中日期右緣
+    /// 約 532、英文預設約 581，皆不被遮擋；更長格式以
+    /// DATE_MAX_W 截斷加省略號，不鑽到圖示下方。
     /// 五天預報列上移至 top219（與面板底間距 4，同 Sense4
     /// 預報間距），底 293，展開視窗高 301；底色同步黑色
     /// 漸層、無玻璃效果。
-    const SENSE4_WIDE_PANEL: (f32, f32, f32, f32) = (6.0, 44.0, 642.0, 171.0);
+    const SENSE4_WIDE_CONTENT_W: f32 = 744.0;
+    const SENSE4_WIDE_PANEL: (f32, f32, f32, f32) = (6.0, 44.0, 726.0, 171.0);
     const SENSE4_WIDE_CARD_LEFT: (f32, f32) = (8.6, 209.9);
-    const SENSE4_WIDE_ICON_CENTER: (f32, f32) = (590.0, 104.0);
+    const SENSE4_WIDE_ICON_CENTER: (f32, f32) = (674.0, 104.0);
     const SENSE4_WIDE_ICON_SIZE: f32 = 160.0;
     const SENSE4_WIDE_INFO_X: f32 = 418.0;
     const SENSE4_WIDE_DATE_TOP: f32 = 63.0;
     const SENSE4_WIDE_TEMP_TOP: f32 = 96.0;
-    const SENSE4_WIDE_HL_LEFT: f32 = 516.0;
+    const SENSE4_WIDE_HL_LEFT: f32 = 600.0;
+    /// 日期最大寬：資訊 x418 + 176 = 594，恰為加寬後圖示在
+    /// 日期列的最左可見邊；超長日期格式省略號截斷。
+    const SENSE4_WIDE_DATE_MAX_W: f32 = 176.0;
     const SENSE4_WIDE_HL_TOP: f32 = 124.0;
     const SENSE4_WIDE_LOCATION_TOP: f32 = 154.0;
     const SENSE4_WIDE_CONDITION_TOP: f32 = 182.0;
@@ -2020,7 +2025,7 @@ impl StyledClockView {
             .absolute()
             .left(gpui::px(SENSE4_WIDE_PAD_X * scale))
             .top(gpui::px(0.0))
-            .w(gpui::px(660.0 * scale))
+            .w(gpui::px(Self::SENSE4_WIDE_CONTENT_W * scale))
             .h(gpui::px(
                 (if self.forecast_visible() {
                     301.0
@@ -2049,11 +2054,13 @@ impl StyledClockView {
                     .absolute()
                     .left(px(Self::SENSE4_WIDE_INFO_X))
                     .top(px(Self::SENSE4_WIDE_DATE_TOP))
+                    .w(px(Self::SENSE4_WIDE_DATE_MAX_W))
                     .h(px(20.0))
                     .text_size(px(17.0))
                     .line_height(px(20.0))
                     .text_color(rgb(0xffffff))
                     .whitespace_nowrap()
+                    .text_ellipsis()
                     .child(self.date_label()),
             );
         if self.settings.show_weather {
@@ -2063,7 +2070,7 @@ impl StyledClockView {
                         .absolute()
                         .left(px(Self::SENSE4_WIDE_INFO_X))
                         .top(px(130.0))
-                        .w(px(220.0))
+                        .w(px(302.0))
                         .text_size(px(14.0))
                         .text_color(rgb(0xffffff))
                         .child(setup_location_label(&self.settings.common.language)),
@@ -2133,7 +2140,7 @@ impl StyledClockView {
                             .absolute()
                             .left(px(Self::SENSE4_WIDE_INFO_X))
                             .top(px(Self::SENSE4_WIDE_LOCATION_TOP))
-                            .w(px(230.0))
+                            .w(px(302.0))
                             .h(px(26.0))
                             .text_size(px(22.0))
                             .line_height(px(26.0))
@@ -2147,7 +2154,7 @@ impl StyledClockView {
                             .absolute()
                             .left(px(Self::SENSE4_WIDE_INFO_X))
                             .top(px(Self::SENSE4_WIDE_CONDITION_TOP))
-                            .w(px(110.0))
+                            .w(px(150.0))
                             .h(px(21.0))
                             .text_size(px(17.0))
                             .line_height(px(21.0))
@@ -2162,7 +2169,7 @@ impl StyledClockView {
                     root = root.child(
                         div()
                             .absolute()
-                            .left(px(Self::SENSE4_WIDE_INFO_X + 116.0))
+                            .left(px(Self::SENSE4_WIDE_INFO_X + 180.0))
                             .top(px(Self::SENSE4_WIDE_CONDITION_TOP - 2.0))
                             .h(px(22.0))
                             .overflow_hidden()
@@ -2176,13 +2183,17 @@ impl StyledClockView {
             root = root
                 .child(black_gradient_rounded(
                     self.scale(),
-                    6.0,
+                    panel_x,
                     Self::SENSE4_WIDE_FORECAST_TOP,
-                    642.0,
+                    panel_w,
                     74.0,
                     6.0,
                 ))
-                .child(self.wide_forecast_row(6.0, Self::SENSE4_WIDE_FORECAST_TOP + 6.0, 642.0));
+                .child(self.wide_forecast_row(
+                    panel_x,
+                    Self::SENSE4_WIDE_FORECAST_TOP + 6.0,
+                    panel_w,
+                ));
         }
         let height = if self.forecast_visible() {
             301.0
@@ -2191,7 +2202,7 @@ impl StyledClockView {
         };
         // overlay 覆蓋含留空的完整視窗，動畫不被邊緣裁切。
         self.root(cx).child(root).child(self.weather_overlay(
-            660.0 + SENSE4_WIDE_PAD_X * 2.0,
+            Self::SENSE4_WIDE_CONTENT_W + SENSE4_WIDE_PAD_X * 2.0,
             height + SENSE4_WIDE_PAD_BOTTOM,
         ))
     }
@@ -2488,8 +2499,44 @@ impl StyledClockView {
 }
 
 impl Render for StyledClockView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        match self.style {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // flip_time 可能在本幀啟動翻頁（分鐘/整點變更），先呼叫
+        // 再判斷動畫狀態（render_* 內重呼叫為冪等）；類比/雙時鐘
+        // 無翻頁與天氣 overlay，不請求動畫幀。
+        let flip_style = matches!(
+            self.style,
+            ClockStyle::ModernFlipClock
+                | ClockStyle::WideFlipClock
+                | ClockStyle::Sense4FlipClock
+                | ClockStyle::Sense4WideFlipClock
+                | ClockStyle::FlipClockNoWeather
+        );
+        if flip_style {
+            self.flip_time();
+        }
+        let (fps_token, animating) = {
+            let now = std::time::Instant::now();
+            let flip =
+                flip_style && (self.hour_tab.is_flipping(now) || self.minute_tab.is_flipping(now));
+            let fx = crate::platform::style_has_weather(self.style)
+                && self.fx.fx_playing(&self.settings);
+            let kind = match (flip, fx) {
+                (true, true) => "flip+fx",
+                (true, false) => "flip",
+                (false, true) => "fx",
+                (false, false) => "idle",
+            };
+            let token = self.frame_stats.begin_frame(
+                flip || fx,
+                kind,
+                format!("{:?} scale={:.2}", self.style, self.settings.common.scale),
+            );
+            (token, flip || fx)
+        };
+        if animating {
+            window.request_animation_frame();
+        }
+        let element = match self.style {
             ClockStyle::ModernFlipClock => self.render_modern(cx),
             ClockStyle::WideFlipClock => self.render_wide(cx),
             ClockStyle::Sense4FlipClock => self.render_sense4(cx),
@@ -2507,7 +2554,9 @@ impl Render for StyledClockView {
                 .justify_center()
                 .text_color(rgb(0xffffff))
                 .child("FlipClock 由 main.rs 開啟"),
-        }
+        };
+        self.frame_stats.end_frame(fps_token);
+        element
     }
 }
 
@@ -2582,18 +2631,19 @@ mod tests {
     #[test]
     #[allow(clippy::assertions_on_constants)]
     fn sense4_wide_geometry() {
-        // Budapest 參考圖換算：面板 6..648 x 44..215 在
-        // 660x223 內；可見牌 x23..400、y5..199（175.7x194）
+        // Budapest 參考圖換算：面板 6..732 x 44..215 在
+        // 744x223 內（2026-12-19 加寬 84 防日期被圖示遮擋）；
+        // 可見牌 x23..400、y5..199（175.7x194）
         // 突出面板上緣 39（20.1%），底板左露 17（9.7% 牌寬，
         // 參考圖 9.9%），牌底到面板底 16（8.2% 牌高），
-        // 狀況底 203 到面板底 12。圖示 160 中心 (590,104)：
-        // 太陽可見寬 181/256*160 約 113（533..647 不出面板、
+        // 狀況底 203 到面板底 12。圖示 160 中心 (674,104)：
+        // 太陽可見寬 181/256*160 約 113（617..731 不出面板、
         // 上緣約 45 與面板頂齊）；大溫度估寬右緣約 512 <
-        // 太陽左緣 533 不遮溫度；資訊列底（狀況 182+21=203）
+        // 太陽左緣 617 不遮溫度；資訊列底（狀況 182+21=203）
         // 在面板底 215 內；預報列 219..293（與面板間距 4）
         // 在展開高 301 內。
         let (x, y, w, h) = StyledClockView::SENSE4_WIDE_PANEL;
-        assert!(x + w <= 660.0 && y + h <= 223.0);
+        assert!(x + w <= StyledClockView::SENSE4_WIDE_CONTENT_W && y + h <= 223.0);
         let protrude = y - 5.0;
         assert!((0.15..=0.25).contains(&(protrude / 194.0)));
         assert!(199.0 < y + h);
@@ -2613,6 +2663,20 @@ mod tests {
         assert!(cy - sun_visible_h / 2.0 > 0.0);
         let temp_right = StyledClockView::SENSE4_WIDE_INFO_X + 46.0 * 0.6 * 3.0 + 18.0 * 0.6;
         assert!(temp_right < cx - sun_visible_w / 2.0);
+        // 日期不被圖示遮擋（2026-12-19 使用者截圖）：圖示在
+        // 日期列（y63..83）依資產 alpha 量測可見左緣最左約
+        // 為圖示盒左緣（中心-80=594）；繁中日期寬約 114.1
+        // （CoreText 量測）、英文預設「Wed, 31 December」以
+        // Droid Sans Mono 約 163.2，右緣皆須在圖示可見左緣
+        // 之前並留間距；
+        // 日期元素最大寬右緣不超過圖示盒左緣，超長格式截斷。
+        let icon_box_left = cx - size / 2.0;
+        assert!(StyledClockView::SENSE4_WIDE_INFO_X + 114.1 + 12.0 <= icon_box_left);
+        assert!(StyledClockView::SENSE4_WIDE_INFO_X + 163.2 + 12.0 <= icon_box_left);
+        assert!(
+            StyledClockView::SENSE4_WIDE_INFO_X + StyledClockView::SENSE4_WIDE_DATE_MAX_W
+                <= icon_box_left
+        );
         assert!(StyledClockView::SENSE4_WIDE_CONDITION_TOP + 21.0 <= y + h);
         assert_eq!(StyledClockView::SENSE4_WIDE_FORECAST_TOP - (y + h), 4.0);
         assert!(StyledClockView::SENSE4_WIDE_FORECAST_TOP + 74.0 <= 301.0);
@@ -2627,8 +2691,8 @@ mod tests {
         // 估算三位數溫度 "100°" 等最寬情況，右緣須在底板內
         // 並留邊距。Modern 底板 100..400、右欄 right118；
         // Sense4 資訊列 12..388、右欄 right34；Wide 底板
-        // 7..493、溫度 left280；Sense4Wide 面板 6..648、
-        // 溫度 left418、高低溫右緣 516+76=592。
+        // 7..493、溫度 left280；Sense4Wide 面板 6..732、
+        // 溫度 left418、高低溫右緣 600+76=676。
         let est = |chars: f32, size: f32| chars * size * 0.66;
         let modern_right = 500.0 - 118.0;
         assert!(modern_right <= 400.0 - 12.0);
@@ -2639,8 +2703,8 @@ mod tests {
         assert!(sense4_right - est(11.0, 15.0) > 240.0);
         assert!(280.0 + est(4.0, 38.0) <= 493.0 - 12.0);
         assert!(280.0 + 170.0 <= 493.0 - 12.0);
-        assert!(418.0 + est(4.0, 46.0) + est(1.0, 18.0) <= 648.0 - 12.0);
-        assert!(516.0 + 76.0 <= 648.0 - 12.0);
+        assert!(418.0 + est(4.0, 46.0) + est(1.0, 18.0) <= 732.0 - 12.0);
+        assert!(600.0 + 76.0 <= 732.0 - 12.0);
     }
 
     #[test]
@@ -2667,11 +2731,11 @@ mod tests {
         );
         assert_eq!(
             style_window_size(ClockStyle::Sense4WideFlipClock, false),
-            (756.0, 255.0)
+            (840.0, 255.0)
         );
         assert_eq!(
             style_window_size(ClockStyle::Sense4WideFlipClock, true),
-            (756.0, 333.0)
+            (840.0, 333.0)
         );
         assert_eq!(
             style_window_size(ClockStyle::AnalogClockBig, false),
