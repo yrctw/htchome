@@ -1204,6 +1204,56 @@ fn main() {
             }
         }
 
+        // 驗證用：HTCHOME_TEST_SCALE=<percent>:<delay_secs>[:<resize_delay_secs>]
+        // 啟動數秒後比照 Options 套用路徑切換 Widget Size
+        // （更新 SharedState + notify，再 resize 主視窗），
+        // 驗證 scale 切換當下視窗/底版幾何是否同步更新；
+        // resize_delay_secs > 0 時延遲 resize，強制 render
+        // 先於視窗 resize（macOS 非同步 resize 競態重現）；
+        // 不寫回設定檔（隔離 -c 設定下使用）。
+        if let Ok(spec) = std::env::var("HTCHOME_TEST_SCALE") {
+            let mut parts = spec.split(':');
+            let percent = parts.next().and_then(|v| v.parse::<f64>().ok());
+            let delay = parts
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(3);
+            let resize_delay = parts
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            if let Some(percent) = percent {
+                let shared_for_scale = shared.clone();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(delay))
+                        .await;
+                    let (settings, handle) = cx.update(|cx| {
+                        shared_for_scale.update(cx, |state, cx| {
+                            state.settings.common.scale = percent / 100.0;
+                            state.request_refresh();
+                            cx.notify();
+                            (state.settings.clone(), state.main_window)
+                        })
+                    });
+                    if resize_delay > 0 {
+                        cx.background_executor()
+                            .timer(Duration::from_secs(resize_delay))
+                            .await;
+                    }
+                    cx.update(|cx| {
+                        if let Some(handle) = handle {
+                            let _ = handle.update(cx, |_, window, _| {
+                                window.resize(style_window_size(&settings));
+                                apply_main_window_behavior(window, &settings, false);
+                            });
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+
         // 原生選單（右鍵選單 / status item）命令佇列輪詢。
         let shared_for_poll = shared.clone();
         cx.spawn(async move |cx| {

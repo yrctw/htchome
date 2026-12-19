@@ -166,6 +166,8 @@ pub fn switch_style(style: ClockStyle, shared: &Entity<SharedState>, cx: &mut Ap
                 | ClockStyle::Sense4WideFlipClock
                 | ClockStyle::GlassFlipClock
                 | ClockStyle::GlassWideFlipClock
+                | ClockStyle::HyperGlassFlipClock
+                | ClockStyle::HyperGlassWideFlipClock
         ) && state
             .settings
             .location_code

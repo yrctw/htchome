@@ -190,6 +190,50 @@ pub fn hyper_glass_active() -> bool {
     }
 }
 
+/// macOS HyperGlass 同步快取鍵：底版矩形 + GPUI view 身分 +
+/// 其 frame + superview flipped。GPUI `window.resize` 在 macOS
+/// 為非同步（foreground executor 排程 setContentSize），切換
+/// Widget Size / 預報展開時，render 可能先於實際 resize 執行：
+/// 此時以舊視窗高換算的玻璃 frame 若只以矩形為快取鍵，resize
+/// 完成後的 render 會 cache-hit 而永不修正，玻璃底版停留在
+/// 舊高度換算的位置（預報列看似過高、內容靠上、下方空白）。
+/// frame 納入鍵後，視窗尺寸一變即重新同步；view 身分納入鍵
+/// 則避免重開主視窗（樣式切換）時誤用舊視窗的快取。
+#[cfg(any(target_os = "macos", test))]
+pub(crate) type HyperGlassSyncKey = (usize, bool, [i32; 4], Vec<(i32, i32, i32, i32, i32)>);
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn hyper_glass_sync_key(
+    view_id: usize,
+    flipped: bool,
+    frame: (f64, f64, f64, f64),
+    rects: &[(f32, f32, f32, f32, f32)],
+) -> HyperGlassSyncKey {
+    let quantize = |v: f64| (v * 100.0).round() as i32;
+    (
+        view_id,
+        flipped,
+        [
+            quantize(frame.0),
+            quantize(frame.1),
+            quantize(frame.2),
+            quantize(frame.3),
+        ],
+        rects
+            .iter()
+            .map(|r| {
+                (
+                    quantize(r.0 as f64),
+                    quantize(r.1 as f64),
+                    quantize(r.2 as f64),
+                    quantize(r.3 as f64),
+                    quantize(r.4 as f64),
+                )
+            })
+            .collect(),
+    )
+}
+
 /// 同步 HyperGlass 原生玻璃底版矩形（GPUI 座標：左上原點、
 /// 單位 point，(x, y, w, h, corner_radius)；第一個為主面板、
 /// 第二個為預報列）；空陣列移除。render 每幀呼叫且在底版
@@ -977,39 +1021,21 @@ mod macos {
         objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some()
     }
 
-    type RectKey = (i32, i32, i32, i32, i32);
-
     thread_local! {
         static HYPER_GLASS_VIEWS: std::cell::RefCell<Vec<usize>> =
             const { std::cell::RefCell::new(Vec::new()) };
-        static HYPER_GLASS_LAST: std::cell::RefCell<Vec<RectKey>> =
-            const { std::cell::RefCell::new(Vec::new()) };
+        static HYPER_GLASS_LAST: std::cell::RefCell<Option<super::HyperGlassSyncKey>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     pub fn sync_hyper_glass(window: &Window, rects: &[(f32, f32, f32, f32, f32)]) {
         if MainThreadMarker::new().is_none() {
             return;
         }
-        // 快取：矩形未變（量化 0.01pt）不重複 AppKit 操作，
-        // render 每幀呼叫成本近零。
-        let key: Vec<RectKey> = rects
-            .iter()
-            .map(|r| {
-                (
-                    (r.0 * 100.0) as i32,
-                    (r.1 * 100.0) as i32,
-                    (r.2 * 100.0) as i32,
-                    (r.3 * 100.0) as i32,
-                    (r.4 * 100.0) as i32,
-                )
-            })
-            .collect();
-        let unchanged = HYPER_GLASS_LAST.with(|last| *last.borrow() == key);
-        if unchanged {
-            return;
-        }
-        HYPER_GLASS_LAST.with(|last| *last.borrow_mut() = key);
-
+        // 先取得 view / frame 再比對快取：鍵含 frame 與 view
+        // 身分（見 super::hyper_glass_sync_key），視窗 resize
+        // 完成或主視窗重開後必重新同步，不殘留舊高度換算的
+        // 玻璃位置。取不到 handle 時不寫快取，下一幀重試。
         let handle = <Window as HasWindowHandle>::window_handle(window);
         let Ok(handle) = handle else { return };
         let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
@@ -1020,6 +1046,28 @@ mod macos {
         // 所有 selector 皆 AppKit 公開 API，參數型別對齊簽章
         // （NSRect 以 objc2_foundation 型別傳遞）。
         unsafe {
+            let superview: *mut AnyObject = msg_send![gpui_view, superview];
+            let flipped: bool = if superview.is_null() {
+                false
+            } else {
+                msg_send![superview, isFlipped]
+            };
+            let gpui_frame: objc2_foundation::NSRect = msg_send![gpui_view, frame];
+            let key = super::hyper_glass_sync_key(
+                gpui_view as usize,
+                flipped,
+                (
+                    gpui_frame.origin.x,
+                    gpui_frame.origin.y,
+                    gpui_frame.size.width,
+                    gpui_frame.size.height,
+                ),
+                rects,
+            );
+            let unchanged = HYPER_GLASS_LAST.with(|last| last.borrow().as_ref() == Some(&key));
+            if unchanged {
+                return;
+            }
             // 移除舊 glass views。
             HYPER_GLASS_VIEWS.with(|views| {
                 for ptr in views.borrow_mut().drain(..) {
@@ -1029,14 +1077,12 @@ mod macos {
                 }
             });
             if rects.is_empty() || !hyper_glass_available() {
+                HYPER_GLASS_LAST.with(|last| *last.borrow_mut() = Some(key));
                 return;
             }
-            let superview: *mut AnyObject = msg_send![gpui_view, superview];
             if superview.is_null() {
                 return;
             }
-            let flipped: bool = msg_send![superview, isFlipped];
-            let gpui_frame: objc2_foundation::NSRect = msg_send![gpui_view, frame];
             let cls =
                 objc2::runtime::AnyClass::get(c"NSGlassEffectView").expect("checked available");
             for &(x, y, w, h, radius) in rects {
@@ -1057,6 +1103,12 @@ mod macos {
                     objc2_foundation::NSSize::new(w as f64, h as f64),
                 );
                 let _: () = msg_send![view, setFrame: frame];
+                // autoresizing：superview 高度變化（視窗 resize
+                // 先於下一幀 render 同步）時保持與上緣距離，
+                // 玻璃不先停留在舊高度位置。非 flipped 座標
+                // 上緣為 MaxYMargin(32)；flipped 為 MinYMargin(8)。
+                let mask: usize = if flipped { 8 } else { 32 };
+                let _: () = msg_send![view, setAutoresizingMask: mask];
                 let _: () = msg_send![view, setCornerRadius: radius as f64];
                 // NSGlassEffectViewStyleRegular = 0（預設即 regular，
                 // 明確設定避免未來預設變更；selector 不存在時跳過）。
@@ -1074,6 +1126,7 @@ mod macos {
                 ];
                 HYPER_GLASS_VIEWS.with(|views| views.borrow_mut().push(view as usize));
             }
+            HYPER_GLASS_LAST.with(|last| *last.borrow_mut() = Some(key));
             if std::env::var_os("HTCHOME_HYPER_DEBUG").is_some() {
                 eprintln!(
                     "[hyper] flipped={flipped} gpui_frame={:?} rects={rects:?}",
@@ -1690,6 +1743,66 @@ mod tests {
         assert!(plist.contains("<string>-c</string>"));
         assert!(plist.contains("/tmp/a&amp;b.json"));
         assert!(plist.contains("<key>RunAtLoad</key>"));
+    }
+
+    #[test]
+    fn window_size_is_content_times_scale_all_styles() {
+        // 13 skin × 預報展開/收合 × 代表 scale（含 100% 與
+        // 20/90/130/200%）：視窗尺寸恆 = 內容尺寸 × scale，
+        // 切換 scale 當下 resize 目標即此值，不殘留舊尺寸。
+        for style in ALL_STYLES {
+            for forecast in [false, true] {
+                let (base_w, base_h) = style_base_size(style, forecast);
+                for scale in [0.2, 0.9, 1.0, 1.3, 2.0] {
+                    let mut settings = ClockSettings {
+                        style,
+                        show_forecast: forecast,
+                        show_weather: true,
+                        show_wind_speed: false,
+                        show_humidity: false,
+                        ..ClockSettings::default()
+                    };
+                    settings.common.scale = scale;
+                    let size = style_window_size(&settings);
+                    assert!(
+                        (size.width.as_f32() - base_w * scale as f32).abs() < 0.01,
+                        "{style:?} forecast={forecast} scale={scale} width {} != {}",
+                        size.width.as_f32(),
+                        base_w * scale as f32
+                    );
+                    assert!(
+                        (size.height.as_f32() - base_h * scale as f32).abs() < 0.01,
+                        "{style:?} forecast={forecast} scale={scale} height {} != {}",
+                        size.height.as_f32(),
+                        base_h * scale as f32
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hyper_glass_sync_key_tracks_window_frame() {
+        // 回歸：scale 90%->100% 時矩形已是新 scale、視窗高
+        // 仍是舊值（非同步 resize 未完成）的同步結果，不得
+        // 與 resize 完成後同矩形的同步視為相同而 cache-hit，
+        // 否則玻璃停留在舊高度換算位置（預報列跑版）。
+        let rects = [
+            (54.0, 44.0, 726.0, 171.0, 17.0),
+            (54.0, 227.0, 726.0, 74.0, 17.0),
+        ];
+        let before_resize = hyper_glass_sync_key(1, false, (0.0, 0.0, 749.0, 307.0), &rects);
+        let after_resize = hyper_glass_sync_key(1, false, (0.0, 0.0, 832.0, 341.0), &rects);
+        assert_ne!(before_resize, after_resize);
+        assert_eq!(
+            after_resize,
+            hyper_glass_sync_key(1, false, (0.0, 0.0, 832.0, 341.0), &rects)
+        );
+        // 主視窗重開（新 view）同矩形同尺寸亦須重新同步。
+        assert_ne!(
+            after_resize,
+            hyper_glass_sync_key(2, false, (0.0, 0.0, 832.0, 341.0), &rects)
+        );
     }
 
     #[test]

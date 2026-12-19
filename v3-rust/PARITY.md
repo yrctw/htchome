@@ -550,3 +550,16 @@ Extensions/Weather/{MSN,OpenMeteo,Wttr} / WeatherFX；436 檔、129 個 .cs、59
 - 測試（2026-12-19 收尾）：`cargo test --workspace` clock
   47 + core 23 + ui 3 = 73 通過；`cargo clippy --all-targets
   -- -D warnings`、`cargo fmt --check` 通過。
+- Widget Size 切換跑版修正（2026-12-19 使用者回報
+  HyperGlassWide 調至 100% 後預報面板過高）：根因為 macOS
+  HyperGlass 原生玻璃同步快取只以底版矩形為鍵；GPUI
+  `window.resize` 為非同步，切換 scale/預報展開時 render
+  若先於實際 resize，玻璃 frame 以舊視窗高換算（90%->100%
+  預報玻璃低 34pt），resize 後又 cache-hit 永不修正。
+  修正：快取鍵加入 GPUI view 身分 + frame + flipped，玻璃
+  view 加 autoresizingMask 保持上緣距離；幾何測試斷言
+  13 skin × 預報開合 × 20/90/100/130/200% 視窗尺寸 =
+  內容尺寸 × scale。選單切換至 HyperGlass 系列補上與
+  Options 相同的自動展開預報。驗證用
+  `HTCHOME_TEST_SCALE=<percent>:<delay>[:<resize_delay>]`
+  可重現 render 先於 resize 的競態。
