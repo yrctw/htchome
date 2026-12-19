@@ -24,8 +24,8 @@ use std::time::Duration;
 
 use chrono::{Datelike, Local, NaiveDate};
 use gpui::{
-    App, Context, Entity, Image, ImageFormat, ObjectFit, PathPromptOptions, SharedString, Window,
-    div, img, prelude::*, px, rgba,
+    Anchor, App, Bounds, Context, Entity, Image, ImageFormat, ObjectFit, PathPromptOptions, Pixels,
+    SharedString, Window, anchored, canvas, deferred, div, img, point, prelude::*, px, rgba,
 };
 use gpui_kit::base::input::{Input, InputEvent, InputState};
 use htchome_core::providers::{MsnProvider, WttrProvider, provider_by_name};
@@ -37,8 +37,8 @@ use htchome_ui::settings_ui::{
 
 use crate::menu::refresh_app_menus;
 use crate::platform::{
-    ALL_STYLES, OptionsKind, SharedState, apply_main_window_behavior, open_url, style_label,
-    style_window_size, sync_autostart, sync_dock_icon, sync_status_item,
+    ALL_STYLES, OptionsKind, SharedState, apply_main_window_behavior, open_url, set_window_icon,
+    style_label, style_window_size, sync_autostart, sync_dock_icon, sync_status_item,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -339,6 +339,13 @@ pub struct OptionsView {
     dirty: bool,
     tab: Tab,
     open_dropdown: Option<Dropdown>,
+    /// 各下拉按鈕的視窗座標 bounds（canvas prepaint 每幀寫入），
+    /// 供展開清單以 anchored overlay 定位：清單浮在內容與底部
+    /// 按鈕列之上、下方空間不足時自動向上展開，不再被捲動容器
+    /// 底部裁切（2026-12-19 修正字型下拉被按鈕列遮住）。
+    dropdown_bounds: std::rc::Rc<std::cell::RefCell<[Option<Bounds<Pixels>>; 7]>>,
+    /// 地點搜尋結果清單的錨點 bounds（同上 overlay 定位）。
+    search_anchor_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     search_input: Entity<InputState>,
     /// 覆寫位置名稱輸入（設定→天氣，留空顯示選取地區名稱）。
     override_name_input: Entity<InputState>,
@@ -369,6 +376,8 @@ impl OptionsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Windows：標題列/工作列顯示原版 app icon（非通用圖示）。
+        set_window_icon(window);
         let draft = shared.read(cx).settings.clone();
         let shared_for_close = shared.clone();
         window.on_window_should_close(cx, move |window, cx| {
@@ -510,6 +519,8 @@ impl OptionsView {
                 Ok("date-format") => Some(Dropdown::DateFormat),
                 _ => None,
             },
+            dropdown_bounds: std::rc::Rc::new(std::cell::RefCell::new([None; 7])),
+            search_anchor_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             search_input,
             override_name_input,
             nav_search_input,
@@ -1088,12 +1099,26 @@ impl OptionsView {
     ) -> impl IntoElement {
         let theme = self.theme();
         let open = self.open_dropdown == Some(kind) && enabled;
+        // 按鈕 bounds 捕捉（canvas overlay 不攔截點擊）：清單以
+        // anchored overlay 貼齊按鈕下方展開，下方空間不足（會超出
+        // 視窗）時 GPUI 自動翻到按鈕上方；deferred 繪製層在內容與
+        // 底部按鈕列之上且不受捲動容器裁切。
+        let bounds_cell = self.dropdown_bounds.clone();
+        let capture = canvas(
+            move |bounds, _window, _cx| {
+                bounds_cell.borrow_mut()[kind as usize] = Some(bounds);
+            },
+            |_bounds, _state, _window, _cx| {},
+        )
+        .absolute()
+        .inset_0();
         let mut col = div()
             .mt_1()
             .opacity(if enabled { 1.0 } else { 0.45 })
             .child(
                 div()
                     .id(("dropdown", kind as usize))
+                    .relative()
                     .w_full()
                     .px_2()
                     .py_1()
@@ -1116,7 +1141,8 @@ impl OptionsView {
                         }
                     }))
                     .child(current_label)
-                    .child("▾"),
+                    .child("▾")
+                    .child(capture),
             );
         if open {
             let mut list = div()
@@ -1130,7 +1156,7 @@ impl OptionsView {
                 .border_1()
                 .border_color(theme.border)
                 .rounded(px(8.0))
-                .bg(theme.card_bg);
+                .bg(theme.popover_bg());
             let lang = self.draft.common.language.clone();
             for (index, (value, label)) in items.into_iter().enumerate() {
                 // 字型預覽樣本涵蓋拉丁/數字/繁中/溫度符號，
@@ -1173,9 +1199,37 @@ impl OptionsView {
                         .children(preview),
                 );
             }
-            col = col.child(list);
+            let bounds = self.dropdown_bounds.borrow()[kind as usize];
+            col = col.child(match bounds {
+                Some(bounds) => Self::popover_list(bounds, list.w(bounds.size.width)),
+                None => {
+                    // 首幀尚無 bounds（如驗證用預開）：先文件流展開，
+                    // 下一幀 bounds 捕捉完成後改 overlay。
+                    cx.spawn(async |this, cx| {
+                        let _ = this.update(cx, |_this, cx| cx.notify());
+                    })
+                    .detach();
+                    list.into_any_element()
+                }
+            });
         }
         col
+    }
+
+    /// 展開清單 overlay：貼齊錨點（下拉按鈕/搜尋錨點）下方，
+    /// 下方空間不足以容納清單時自動向上展開；deferred 層浮在
+    /// 設定內容與底部按鈕列之上，不被捲動容器裁切。清單內部
+    /// 捲動的 stop_propagation 由清單自身處理（見呼叫端）。
+    fn popover_list(bounds: Bounds<Pixels>, list: impl IntoElement) -> gpui::AnyElement {
+        deferred(
+            anchored()
+                .attach(bounds, Anchor::BottomLeft)
+                .anchor(Anchor::TopLeft)
+                .offset(point(px(0.0), px(2.0)))
+                .child(list),
+        )
+        .with_priority(1)
+        .into_any_element()
     }
 
     fn general_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1673,17 +1727,32 @@ impl OptionsView {
         if !self.search_status.is_empty() {
             col = col.child(self.note(self.search_status.clone()));
         }
+        // 搜尋結果清單錨點（高度 0、每幀捕捉 bounds）：結果以
+        // overlay 展開（同下拉選單），不被捲動容器底部裁切、
+        // 空間不足向上展開；點選後清單消失。
+        {
+            let cell = self.search_anchor_bounds.clone();
+            col = col.child(
+                div().relative().w_full().h(px(0.0)).child(
+                    canvas(
+                        move |bounds, _window, _cx| cell.set(Some(bounds)),
+                        |_bounds, _state, _window, _cx| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                ),
+            );
+        }
         if !self.search_results.is_empty() {
             let mut list = div()
                 .id("search-results")
-                .mt_1()
                 .max_h(px(220.0))
                 .overflow_y_scroll()
                 .on_scroll(|_event, _window, cx| cx.stop_propagation())
                 .border_1()
                 .border_color(self.theme().border)
                 .rounded(px(4.0))
-                .bg(self.theme().card_bg);
+                .bg(self.theme().popover_bg());
             for (index, location) in self.search_results.iter().enumerate() {
                 let selected = draft.location_code.as_deref() == Some(location.code.as_str());
                 list = list.child(
@@ -1744,7 +1813,10 @@ impl OptionsView {
                         ),
                 );
             }
-            col = col.child(list);
+            col = col.child(match self.search_anchor_bounds.get() {
+                Some(bounds) => Self::popover_list(bounds, list.w(bounds.size.width)),
+                None => list.into_any_element(),
+            });
         }
         col = col.child(self.note(tr(
             &lang,
@@ -2489,6 +2561,15 @@ impl Render for OptionsView {
                     .id("options-scroll")
                     .flex_1()
                     .overflow_y_scroll()
+                    // 頁面捲動時關閉展開中的下拉（overlay 定位於視窗
+                    // 座標，捲動後會與按鈕脫節）；清單內部捲動已
+                    // stop_propagation，不會誤關。
+                    .on_scroll(cx.listener(|this, _event, _window, cx| {
+                        if this.open_dropdown.is_some() {
+                            this.open_dropdown = None;
+                            cx.notify();
+                        }
+                    }))
                     .px_5()
                     .pb_3()
                     .child(div().w_full().min_w_0().child(content)),

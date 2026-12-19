@@ -17,3 +17,7 @@ gpui_platform.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform = { workspace = true, features = ["runtime_shaders", "font-kit"] }
+
+[build-dependencies]
+# Windows exe icon 資源嵌入（build.rs 僅 windows target 執行）。
+embed-resource = "3.0"

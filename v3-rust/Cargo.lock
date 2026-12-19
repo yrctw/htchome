@@ -3251,6 +3251,7 @@ name = "htchome-clock"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "embed-resource",
  "gpui",
  "gpui-kit",
  "gpui_platform",
@@ -3278,6 +3279,7 @@ dependencies = [
 name = "htchome-news"
 version = "0.1.0"
 dependencies = [
+ "embed-resource",
  "gpui",
  "gpui_platform",
  "htchome-ui",
@@ -3287,6 +3289,7 @@ dependencies = [
 name = "htchome-photos"
 version = "0.1.0"
 dependencies = [
+ "embed-resource",
  "gpui",
  "gpui_platform",
  "htchome-ui",
@@ -3303,6 +3306,7 @@ dependencies = [
 name = "htchome-weather"
 version = "0.1.0"
 dependencies = [
+ "embed-resource",
  "gpui",
  "gpui_platform",
  "htchome-ui",

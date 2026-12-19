@@ -345,3 +345,28 @@ Extensions/Weather/{MSN,OpenMeteo,Wttr} / WeatherFX；436 檔、129 個 .cs、59
   字型邏輯為共用程式碼，Windows 下次打包自動生效。
 - 測試：Mac clock 39 + core 21 + ui 3（新增 info_font 測試），
   clippy 0 警告、fmt 通過。
+
+### 2026-12-19 下拉清單 overlay + Windows app icon
+
+- 下拉清單被底部按鈕列遮住（Windows 截圖回報，macOS 同構）：
+  根因是清單在文件流內展開、位於設定頁捲動容器中，按鈕在
+  視窗底部附近時清單超出捲動視口被裁切（按鈕列在流內其下）。
+  修正：所有下拉（時區/日期格式/語言/供應商/字型）與地點
+  搜尋結果清單改 deferred + anchored overlay——貼齊按鈕下方
+  展開、下方空間不足自動向上展開、浮在內容與底部按鈕列之上
+  且不受捲動容器裁切；按鈕 bounds 由 canvas prepaint 每幀
+  捕捉。清單高度上限（180/搜尋 220）、內部捲動
+  stop_propagation、點選關閉行為不變；頁面捲動時自動關閉
+  下拉（overlay 為視窗座標，捲動後與按鈕脫節）。清單底色改
+  不透明 popover_bg（macOS 半透明卡片色會透出後方文字）。
+  點外關閉原先即不存在，維持原行為。Mac 截圖驗證：字型下拉
+  向上展開完整可見、日期格式下拉向下 overlay
+  （~/workspace/htchome-shots/dropdown-*-mac.png）。
+- Windows 工作列不顯示原版 app icon：根因是 exe 未嵌入 icon
+  資源且 GPUI 視窗未設 WM_SETICON。四個 app crate 各加
+  build.rs + app.rc（embed-resource，僅 windows target），
+  分別嵌入原版 clock/weather/news/photos icon（assets/icons，
+  含 16/32/48/256）；Clock 主視窗與設定視窗另送 WM_SETICON
+  （ICON_SMALL/ICON_BIG，原版 clock_icon.ico 經
+  CreateIconFromResourceEx），工作列按鈕/Alt-Tab/標題列顯示
+  原版圖示。macOS build/test 不受影響。

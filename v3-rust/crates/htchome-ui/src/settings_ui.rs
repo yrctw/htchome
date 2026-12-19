@@ -156,6 +156,14 @@ pub struct GlassTheme {
 }
 
 impl GlassTheme {
+    /// 浮出清單（下拉/搜尋結果 overlay）底色：卡片色但不透明，
+    /// 避免 macOS 半透明卡片讓後方文字透出影響閱讀。
+    pub fn popover_bg(self) -> Rgba {
+        let mut bg = self.card_bg;
+        bg.a = 1.0;
+        bg
+    }
+
     pub fn from_appearance(appearance: WindowAppearance) -> Self {
         let dark = matches!(
             appearance,

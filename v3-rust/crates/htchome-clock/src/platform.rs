@@ -420,6 +420,17 @@ pub fn bring_to_front(window: &Window) {
 #[cfg(not(target_os = "macos"))]
 pub fn bring_to_front(_window: &Window) {}
 
+/// 設定視窗 app icon（Windows 工作列按鈕/Alt-Tab/標題列；
+/// macOS 由 .app bundle icon 處理）。主視窗在
+/// apply_main_window_behavior 內設定，設定視窗開啟時另呼叫。
+#[cfg(target_os = "windows")]
+pub fn set_window_icon(window: &Window) {
+    windows::set_window_icon(window);
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn set_window_icon(_window: &Window) {}
+
 /// 套用主視窗共通行為：置頂/Pin 層級、透明度、不可拖曳（Pin）、
 /// 隱藏 traffic light、無陰影。開啟視窗後、設定變更後、hover 變更時呼叫。
 #[cfg(target_os = "macos")]

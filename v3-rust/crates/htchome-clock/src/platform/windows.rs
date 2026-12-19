@@ -175,6 +175,7 @@ unsafe extern "system" {
     ) -> HWND;
     fn DefWindowProcW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
     fn PostMessageW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> BOOL;
+    fn SendMessageW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
     fn SetForegroundWindow(hwnd: HWND) -> BOOL;
     fn ShowWindow(hwnd: HWND, cmd: i32) -> BOOL;
     fn IsWindow(hwnd: HWND) -> BOOL;
@@ -309,6 +310,7 @@ struct WinState {
     tray_enabled: bool,
     tray_added: bool,
     icon: usize,
+    icon_big: usize,
     taskbar_created: u32,
     settings: Option<ClockSettings>,
     pinned: bool,
@@ -324,6 +326,7 @@ static STATE: Mutex<WinState> = Mutex::new(WinState {
     tray_enabled: false,
     tray_added: false,
     icon: 0,
+    icon_big: 0,
     taskbar_created: 0,
     settings: None,
     pinned: false,
@@ -346,13 +349,16 @@ fn hwnd_of(window: &Window) -> Option<HWND> {
 }
 
 /// 從 ICO 容器挑選最接近目標尺寸的圖示資源（純函式邏輯見 platform 測試）。
-fn tray_icon() -> HICON {
-    let existing = lock().icon;
+/// `big` 為 ICON_BIG（SM_CXICON，Alt-Tab/工作列大圖示），否則
+/// ICON_SMALL（SM_CXSMICON，標題列/系統匣）。HICON 快取於 STATE
+/// 不釋放（程序生命週期內共用）。
+fn app_icon(big: bool) -> HICON {
+    let existing = if big { lock().icon_big } else { lock().icon };
     if existing != 0 {
         return existing as HICON;
     }
     const ICO: &[u8] = include_bytes!("../../../../assets/icons/clock_icon.ico");
-    let size = unsafe { GetSystemMetrics(49) }; // SM_CXSMICON
+    let size = unsafe { GetSystemMetrics(if big { 11 } else { 49 }) }; // SM_CXICON / SM_CXSMICON
     let target = if size > 0 { size as u32 } else { 32 };
     let Some((offset, len)) = super::ico_best_entry(ICO, target) else {
         return std::ptr::null_mut();
@@ -370,9 +376,32 @@ fn tray_icon() -> HICON {
         )
     };
     if !icon.is_null() {
-        lock().icon = icon as usize;
+        if big {
+            lock().icon_big = icon as usize;
+        } else {
+            lock().icon = icon as usize;
+        }
     }
     icon
+}
+
+fn tray_icon() -> HICON {
+    app_icon(false)
+}
+
+/// 設定視窗圖示（工作列按鈕、Alt-Tab、標題列）：GPUI 視窗類別
+/// 未帶 app icon，未設定時工作列顯示通用圖示（使用者 2026-12-19
+/// 回報）。exe 本身的檔案圖示由 build.rs 嵌入的 icon 資源提供。
+pub fn set_window_icon(window: &Window) {
+    let Some(hwnd) = hwnd_of(window) else {
+        return;
+    };
+    const WM_SETICON: u32 = 0x0080;
+    // SAFETY: hwnd 為有效 GPUI 視窗；HICON 由 app_icon 快取持有。
+    unsafe {
+        SendMessageW(hwnd, WM_SETICON, 0, app_icon(false) as LPARAM); // ICON_SMALL
+        SendMessageW(hwnd, WM_SETICON, 1, app_icon(true) as LPARAM); // ICON_BIG
+    }
 }
 
 fn notify_data(hwnd: HWND) -> NOTIFYICONDATAW {
@@ -510,6 +539,7 @@ pub fn apply_main_window_behavior(
     let Some(hwnd) = hwnd_of(window) else {
         return;
     };
+    set_window_icon(window);
     {
         let mut state = lock();
         state.main_hwnd = hwnd as usize;

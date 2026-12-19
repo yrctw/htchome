@@ -42,3 +42,7 @@ raw-window-handle = "0.6"
 # Windows 專屬視窗行為（系統匣/原生選單/置頂/Pin/透明度）：經
 # raw-window-handle 取得 HWND 後以 Win32 FFI 操作（platform::windows）。
 raw-window-handle = "0.6"
+
+[build-dependencies]
+# Windows exe icon 資源嵌入（build.rs 僅 windows target 執行）。
+embed-resource = "3.0"
