@@ -46,6 +46,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+#[cfg(not(target_os = "windows"))]
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
