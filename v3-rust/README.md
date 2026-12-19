@@ -22,6 +22,8 @@ v3-rust/
 ├── scripts/package-macos.sh     # macOS 雙架構 + Universal .app 打包
 ├── scripts/package-macos-dmg.sh # macOS DMG（ARM64 / x86_64）
 ├── scripts/package-windows.ps1  # Windows 原生 MSVC 編譯 + ZIP 打包
+├── scripts/build-windows-x64.bat   # Windows x64 一鍵建置（雙擊）
+├── scripts/build-windows-arm64.bat # Windows ARM64 一鍵建置（雙擊）
 └── crates/
     ├── htchome-core/           # 共用核心：設定、天氣模型、三家天氣供應商
     ├── htchome-ui/             # 共用 GPUI 元件與嵌入資產
@@ -118,6 +120,15 @@ VM、在 VM 內原生 MSVC 編譯打包後取回 ZIP。連線設定：
   `powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Build -CopyToDesktop`，
   會編譯、跑測試、打包並經 Parallels share 放到 Mac 桌面分資料夾；
   `-OutDir <目錄>` 可改放指定目錄，`-SkipTests` 略過測試。
+- 在 Windows 本機（實體機或 VM）只建單一架構：雙擊
+  `scripts\build-windows-x64.bat`（x86-64）或
+  `scripts\build-windows-arm64.bat`（ARM64），會檢查
+  cargo/rustup target（缺 target 自動安裝）、MSVC、Windows SDK，
+  ARM64 另檢查 LLVM clang-cl、x64 無 NASM 時自動用
+  `AWS_LC_SYS_PREBUILT_NASM=1`，然後呼叫
+  `package-windows.ps1 -Build -Arch x64|arm64` 編譯、測試、打包，
+  ZIP 產出於 `dist\windows\`。命令列可用 `/nopause`（結束不暫停）、
+  `/skiptests`（略過測試）。
 
 所有產物未簽章/未公證：macOS 首次開啟請右鍵「打開」或執行
 `xattr -dr com.apple.quarantine "<.app 路徑>"`；Windows

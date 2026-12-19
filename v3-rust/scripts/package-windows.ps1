@@ -15,6 +15,8 @@
 #       ~/Desktop/HTC-Home-Windows-x64/HTC-Home-Windows-x64.zip
 #       ~/Desktop/HTC-Home-Windows-ARM64/HTC-Home-Windows-ARM64.zip
 #   ... -OutDir D:\releases     ZIP 另複製一份到指定目錄（分資料夾）
+#   ... -Build -Arch x64|arm64   只建置打包單一架構（或用
+#       scripts\build-windows-x64.bat / build-windows-arm64.bat）
 #
 # 一般從 Mac 一鍵執行請用 scripts/build-release.sh（會 SSH 進 VM
 # 呼叫本 script 並取回 ZIP）；本 script 也可如上在 VM 內單獨手動
@@ -32,14 +34,21 @@ param(
   [switch]$Build,
   [switch]$SkipTests,
   [switch]$CopyToDesktop,
-  [string]$OutDir = ''
+  [string]$OutDir = '',
+  # both（預設，雙架構）/ x64 / arm64 單架構（build-windows-*.bat 用）
+  [ValidateSet('both', 'x64', 'arm64')]
+  [string]$Arch = 'both'
 )
 $ErrorActionPreference = 'Stop'
 # 經 SSH 從 Mac 執行時主控台編碼可能是 Big5，強制 UTF-8 輸出避免繁中訊息亂碼
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
 $root = Split-Path -Parent $PSScriptRoot
 $stageRoot = Join-Path $root 'dist\windows'
-$targets = @('x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc')
+$allTargets = @{
+  x64   = 'x86_64-pc-windows-msvc'
+  arm64 = 'aarch64-pc-windows-msvc'
+}
+$targets = if ($Arch -eq 'both') { @($allTargets.x64, $allTargets.arm64) } else { @($allTargets[$Arch]) }
 
 function Assert-BuildPrereqs {
   $problems = @()
@@ -87,7 +96,8 @@ function Assert-BuildPrereqs {
       $problems += '找不到 Windows SDK 的 dxc.exe，請安裝 Windows SDK（GPUI shader 編譯需要）'
     }
   }
-  # LLVM clang-cl（ARM64 aws-lc-sys 需要）
+  # LLVM clang-cl（ARM64 aws-lc-sys 需要；純 x64 建置不需）
+  if ($targets -contains $allTargets.arm64) {
   $llvmBin = $env:LLVM_BIN
   if (-not $llvmBin) { $llvmBin = 'C:\Program Files\LLVM\bin' }
   if (Test-Path (Join-Path $llvmBin 'clang-cl.exe')) {
@@ -95,8 +105,9 @@ function Assert-BuildPrereqs {
   } elseif (-not (Get-Command clang-cl.exe -ErrorAction SilentlyContinue)) {
     $problems += "找不到 LLVM clang-cl（ARM64 編譯需要），請安裝 LLVM 或設環境變數 LLVM_BIN 指向其 bin 目錄"
   }
-  # x64 aws-lc-sys：有 NASM 用 NASM，否則用預編譯版
-  if (-not (Get-Command nasm.exe -ErrorAction SilentlyContinue)) {
+  }
+  # x64 aws-lc-sys：有 NASM 用 NASM，否則用預編譯版（純 ARM64 不需）
+  if (($targets -contains $allTargets.x64) -and (-not (Get-Command nasm.exe -ErrorAction SilentlyContinue))) {
     $env:AWS_LC_SYS_PREBUILT_NASM = '1'
     Write-Output '未偵測到 NASM，改用 AWS_LC_SYS_PREBUILT_NASM=1'
   }
@@ -104,7 +115,7 @@ function Assert-BuildPrereqs {
     foreach ($p in $problems) { Write-Error $p -ErrorAction Continue }
     throw '前置檢查未通過，請依上面提示安裝後再重跑。'
   }
-  Write-Output '前置檢查通過（cargo/MSVC/Windows SDK dxc/LLVM clang-cl）'
+  Write-Output "前置檢查通過（cargo/MSVC/Windows SDK dxc，Arch=$Arch）"
 }
 
 if ($Build) {
@@ -119,8 +130,9 @@ if ($Build) {
     if (-not $SkipTests) {
       # 測試以 VM 原生架構（ARM64）跑；x64 exe 在 ARM64 VM 上為模擬執行，
       # 實體 x64 機仍需另行驗證。
-      Write-Output '==> cargo test --workspace --target aarch64-pc-windows-msvc'
-      cargo test --workspace --target aarch64-pc-windows-msvc
+      $testTarget = if ($targets -contains $allTargets.arm64) { $allTargets.arm64 } else { $allTargets.x64 }
+      Write-Output "==> cargo test --workspace --target $testTarget"
+      cargo test --workspace --target $testTarget
       if ($LASTEXITCODE -ne 0) { throw "cargo test 失敗（exit $LASTEXITCODE）" }
     }
   } finally {
@@ -128,16 +140,17 @@ if ($Build) {
   }
 }
 
-if (Test-Path $stageRoot) { Remove-Item $stageRoot -Recurse -Force }
 New-Item -ItemType Directory -Path $stageRoot -Force | Out-Null
 $utf8bom = New-Object System.Text.UTF8Encoding($true)
-foreach ($cfg in @(
+$cfgs = @(
   @{ Target = 'x86_64-pc-windows-msvc'; Zip = 'HTC-Home-Windows-x64.zip'; Folder = 'HTC-Home-Windows-x64'; Arch = 'x64 (x86_64)'
      Note = '適用於一般 Intel/AMD 64 位元 Windows；ARM64 Windows 亦可透過模擬執行，但建議改用 ARM64 版。' },
   @{ Target = 'aarch64-pc-windows-msvc'; Zip = 'HTC-Home-Windows-ARM64.zip'; Folder = 'HTC-Home-Windows-ARM64'; Arch = 'ARM64 (aarch64)'
      Note = '適用於 Windows on ARM 裝置（如 Snapdragon 筆電、Parallels Windows 11 ARM64 VM）。' }
-)) {
+)
+foreach ($cfg in ($cfgs | Where-Object { $targets -contains $_.Target })) {
   $stage = Join-Path $stageRoot $cfg.Target
+  if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
   New-Item -ItemType Directory -Path $stage -Force | Out-Null
   foreach ($exe in 'htchome-clock.exe', 'htchome-weather.exe', 'htchome-news.exe', 'htchome-photos.exe') {
     $src = Join-Path $root "target\$($cfg.Target)\release\$exe"
