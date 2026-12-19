@@ -219,6 +219,11 @@ unsafe extern "system" {
     fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> BOOL;
     fn GetAsyncKeyState(key: i32) -> i16;
     fn MessageBoxW(hwnd: HWND, text: *const u16, caption: *const u16, flags: u32) -> i32;
+    fn InvalidateRect(hwnd: HWND, rect: *const RECT, erase: BOOL) -> BOOL;
+    fn DestroyWindow(hwnd: HWND) -> BOOL;
+    fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> BOOL;
+    fn IsWindowVisible(hwnd: HWND) -> BOOL;
+    fn GetWindow(hwnd: HWND, cmd: u32) -> HWND;
 }
 
 #[link(name = "winmm")]
@@ -318,6 +323,7 @@ struct WinState {
     pending: Option<PendingMenu>,
     pending_drag: Option<(usize, i32, i32)>,
     widget_paths: Vec<std::path::PathBuf>,
+    alpha: f32,
 }
 
 static STATE: Mutex<WinState> = Mutex::new(WinState {
@@ -334,6 +340,7 @@ static STATE: Mutex<WinState> = Mutex::new(WinState {
     pending: None,
     pending_drag: None,
     widget_paths: Vec::new(),
+    alpha: 1.0,
 });
 
 fn lock() -> std::sync::MutexGuard<'static, WinState> {
@@ -526,6 +533,12 @@ unsafe extern "system" fn subclass_proc(
             return 0;
         }
     }
+    // HyperGlass overlay 跟隨主視窗移動/層級/顯示變化（拖曳
+    // 迴圈的 SetWindowPos 亦經此同步，overlay 不落後）。
+    if matches!(msg, 0x0047 | 0x0018) {
+        // WM_WINDOWPOSCHANGED / WM_SHOWWINDOW
+        hyper_follow(hwnd);
+    }
     // SAFETY: subclass 鏈的標準轉交。
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
@@ -625,6 +638,8 @@ pub fn apply_main_window_behavior(
             1.0
         };
         SetLayeredWindowAttributes(hwnd, 0, (alpha * 255.0).round() as u8, LWA_ALPHA);
+        lock().alpha = alpha as f32;
+        hyper_apply_alpha(alpha as f32);
     }
 }
 
@@ -1015,5 +1030,527 @@ pub fn remove_tray_icon() {
         // SAFETY: icon 為 tray_icon 建立並保存的 HICON。
         unsafe { DestroyIcon(icon as HICON) };
         lock().icon = 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HyperGlass 真玻璃底版（rf-glass，MIT，見根目錄 NOTICE.md）
+// ---------------------------------------------------------------------------
+//
+// rf-glass 以螢幕擷取 + DirectComposition 繪製形狀化玻璃（折射/
+// 霜化桌面背景）。它為 attach 的 HWND 建立自己的 composition
+// target，而 GPUI Windows 視窗已有 composition target，直接
+// attach 會得到 DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED
+// （VM 實測）。故建立一張與主視窗同位置/同尺寸、緊貼其下的
+// 透明 click-through overlay 視窗 attach rf-glass，GPUI 透明
+// 底版讓玻璃透出。每視窗一個 shape（主面板），預報列以 lens
+// slot 0 表達第二塊玻璃。座標皆為 device px、client 左上原點，
+// GPUI point 座標乘 window.scale_factor() 換算；overlay 與主
+// 視窗 client 區重合，座標系一致。
+//
+// 狀態機：sync 在 render 內、底版 element 建立之前呼叫，attach
+// 當幀即更新 HYPER_ACTIVE，styles 同幀讀取決定自繪與否，不雙層
+// 也不閃爍常駐。引擎非同步轉 Failed/Off 時 watcher 執行緒更新
+// 快取並 InvalidateRect 請求重繪，下一幀 sync 做 detach 與退避
+// 重試；曾失敗後的重試在 Running 前維持自繪 fallback，避免
+// Starting 期間底版閃爍。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// 目前真玻璃是否應取代自繪底版（attach 成功且 Starting/Running）。
+static HYPER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// 預報 lens 的固定 key（rf-glass 以 key 識別同一 lens 的動畫延續）。
+const HYPER_FORECAST_LENS_KEY: u64 = 1;
+/// attach/引擎失敗後的重試間隔，避免每幀重啟擷取 session。
+const HYPER_RETRY_AFTER: Duration = Duration::from_secs(5);
+
+const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+const WS_EX_TOPMOST: isize = 0x0000_0008;
+const SWP_SHOWWINDOW: u32 = 0x0040;
+const SWP_HIDEWINDOW: u32 = 0x0080;
+
+#[derive(Default)]
+struct HyperState {
+    /// GPUI 主視窗 HWND（isize）；0 = 未 attach。
+    clock: isize,
+    /// 承載 rf-glass 的 overlay HWND；0 = 未建立。
+    overlay: isize,
+    /// 已送出的主面板 shape（device px 量化鍵），避免每幀重送。
+    options_key: Option<(i32, i32, i32, i32, i32)>,
+    /// 已送出的預報 lens 矩形鍵；None = 無 lens。
+    lens_key: Option<(i32, i32, i32, i32, i32)>,
+    /// overlay 已套用的位置/尺寸/可見/置頂鍵，避免每幀 SetWindowPos。
+    follow_key: Option<(i32, i32, i32, i32, bool, bool)>,
+    /// 最近一次失敗時刻（退避重試）。
+    failed_at: Option<Instant>,
+    /// 本輪 Hyper 樣式期間是否曾失敗（重試時 Starting 不抑制自繪）。
+    ever_failed: bool,
+    /// attach 世代：watcher 以此判斷自己是否已被取代。
+    generation: u64,
+    /// debug log 是否已記錄 Running（避免每幀刷 log）。
+    logged_running: bool,
+    /// 已送出的 GlassEffects.opacity（千分比量化鍵）。
+    effects_opacity_key: Option<i32>,
+}
+
+static HYPER: Mutex<HyperState> = Mutex::new(HyperState {
+    clock: 0,
+    overlay: 0,
+    options_key: None,
+    lens_key: None,
+    follow_key: None,
+    failed_at: None,
+    ever_failed: false,
+    generation: 0,
+    logged_running: false,
+    effects_opacity_key: None,
+});
+
+fn hyper_lock() -> std::sync::MutexGuard<'static, HyperState> {
+    HYPER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn hyper_debug() -> bool {
+    std::env::var_os("HTCHOME_HYPER_DEBUG").is_some()
+}
+
+/// 真玻璃是否作用中（供 styles 決定底版自繪與否）。
+pub fn hyper_glass_active() -> bool {
+    HYPER_ACTIVE.load(Ordering::Relaxed)
+}
+
+fn quantize(rect: (f32, f32, f32, f32, f32)) -> (i32, i32, i32, i32, i32) {
+    (
+        rect.0.round() as i32,
+        rect.1.round() as i32,
+        rect.2.round() as i32,
+        rect.3.round() as i32,
+        rect.4.round() as i32,
+    )
+}
+
+fn glass_options(main: (f32, f32, f32, f32, f32), scale_factor: f32) -> rf_glass::GlassOptions {
+    rf_glass::GlassOptions {
+        // Sense4 面板為深色底版，玻璃取深色調。
+        dark: true,
+        radius_px: Some(main.4),
+        cut_corners: true,
+        shape: Some([main.0, main.1, main.2, main.3]),
+        // 對齊自繪 panel_shadow：dy 1pt、blur 2pt、alpha 0x80；
+        // 小範圍陰影，不做大面積擴散。
+        shadow: Some(rf_glass::Shadow {
+            opacity: 0.5,
+            dy: scale_factor,
+            blur: 2.0 * scale_factor,
+        }),
+    }
+}
+
+unsafe extern "system" fn hyper_overlay_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: overlay 不處理任何訊息，全部預設處理。
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// 建立透明 click-through overlay（與主視窗 client 區重合）。
+fn create_hyper_overlay() -> isize {
+    let class_name = wide("HtcHomeHyperGlassOverlay");
+    let class = WNDCLASSEXW {
+        cb_size: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: 0,
+        wnd_proc: Some(hyper_overlay_proc),
+        cls_extra: 0,
+        wnd_extra: 0,
+        // SAFETY: null = 目前程序模組。
+        instance: unsafe { GetModuleHandleW(std::ptr::null()) },
+        icon: std::ptr::null_mut(),
+        cursor: std::ptr::null_mut(),
+        background: std::ptr::null_mut(),
+        menu_name: std::ptr::null(),
+        class_name: class_name.as_ptr(),
+        icon_small: std::ptr::null_mut(),
+    };
+    // SAFETY: class 結構在呼叫期間有效；重複註冊回傳 0 忽略。
+    unsafe { RegisterClassExW(&class) };
+    // SAFETY: class 已註冊；WS_POPUP 無邊框，exstyle 使其
+    // click-through、不搶焦點、不進工作列。不可加
+    // WS_EX_LAYERED：layered 視窗的 DirectComposition per-pixel
+    // alpha 被忽略，shape 外呈不透明黑色大框（VM 實測，移除
+    // 後 shape 外完全透明）；視窗 alpha 改以 rf-glass
+    // GlassEffects.opacity 同步（見 hyper_apply_effects_opacity）。
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW as u32,
+            class_name.as_ptr(),
+            wide("").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            GetModuleHandleW(std::ptr::null()),
+            std::ptr::null_mut(),
+        )
+    };
+    hwnd as isize
+}
+
+/// overlay 跟隨主視窗：位置/尺寸對齊 client 區、z-order 緊貼
+/// 主視窗之下、置頂與可見狀態鏡射。呼叫端須持有 HYPER 鎖。
+fn hyper_follow_locked(state: &mut HyperState) {
+    if state.clock == 0 || state.overlay == 0 {
+        return;
+    }
+    let clock = state.clock as HWND;
+    let overlay = state.overlay as HWND;
+    let mut client = RECT::default();
+    let mut origin = POINT { x: 0, y: 0 };
+    // SAFETY: clock/overlay 為有效視窗，主執行緒呼叫。
+    let (visible, topmost) = unsafe {
+        GetClientRect(clock, &mut client);
+        ClientToScreen(clock, &mut origin);
+        (
+            IsWindowVisible(clock) != 0,
+            GetWindowLongPtrW(clock, GWL_EXSTYLE) & WS_EX_TOPMOST != 0,
+        )
+    };
+    let key = (
+        origin.x,
+        origin.y,
+        client.right - client.left,
+        client.bottom - client.top,
+        visible,
+        topmost,
+    );
+    if state.follow_key == Some(key) {
+        return;
+    }
+    state.follow_key = Some(key);
+    // SAFETY: 同上；先鏡射置頂帶，再以 insertAfter=clock 把
+    // overlay 放到主視窗正下方。
+    unsafe {
+        let overlay_topmost = GetWindowLongPtrW(overlay, GWL_EXSTYLE) & WS_EX_TOPMOST != 0;
+        if overlay_topmost != topmost {
+            SetWindowPos(
+                overlay,
+                if topmost {
+                    HWND_TOPMOST
+                } else {
+                    HWND_NOTOPMOST
+                },
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        SetWindowPos(
+            overlay,
+            clock,
+            key.0,
+            key.1,
+            key.2,
+            key.3,
+            SWP_NOACTIVATE
+                | if visible {
+                    SWP_SHOWWINDOW
+                } else {
+                    SWP_HIDEWINDOW
+                },
+        );
+    }
+}
+
+/// subclass 回呼用：主視窗移動/層級/顯示變化時同步 overlay。
+fn hyper_follow(clock: HWND) {
+    let mut state = hyper_lock();
+    if state.clock == clock as isize {
+        // 位置已變，強制重新套用（follow_key 比對仍會擋下未變者，
+        // 但 z-order 變化不反映在 key 內，故先清除）。
+        state.follow_key = None;
+        hyper_follow_locked(&mut state);
+    }
+}
+
+/// 確保 overlay 緊貼主視窗正下方。其他視窗（設定視窗等）開啟/
+/// 浮起時會插到主視窗與 overlay 之間：主視窗透明底版透出的是
+/// 該視窗的深色背景、玻璃被壓在其下，主底版看似黑色無效果
+/// （預報列未被重疊時仍有折射）。sync 與 watcher 定期檢查
+/// z-order，不符才 SetWindowPos 修正，不干擾其他視窗層級
+/// （overlay 永遠在主視窗之下）。呼叫端須持有 HYPER 鎖。
+fn hyper_assert_zorder_locked(state: &HyperState) {
+    if state.clock == 0 || state.overlay == 0 {
+        return;
+    }
+    const GW_HWNDNEXT: u32 = 2;
+    // SAFETY: clock/overlay 為有效視窗。
+    unsafe {
+        if GetWindow(state.clock as HWND, GW_HWNDNEXT) != state.overlay as HWND {
+            SetWindowPos(
+                state.overlay as HWND,
+                state.clock as HWND,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            if hyper_debug() {
+                eprintln!("[hyper] z-order re-asserted below clock");
+            }
+        }
+    }
+}
+
+/// 玻璃整體不透明度 = 視窗 layered alpha（opacity 設定/hover）
+/// × HyperGlass 效果不透明度滑桿（platform 全域百分比），以
+/// rf-glass GlassEffects.opacity 套用（overall opacity
+/// multiplier；LookParams.tint 是主題色調濃度，非不透明度，
+/// 故不用）。呼叫端須持有 HYPER 鎖。
+fn hyper_apply_effects_opacity_locked(state: &mut HyperState, alpha: f32) {
+    if state.overlay == 0 {
+        return;
+    }
+    let percent = super::hyperglass_effect_opacity_percent();
+    let opacity = (alpha * percent as f32 / 100.0).clamp(0.0, 1.0);
+    let key = (opacity * 1000.0).round() as i32;
+    if state.effects_opacity_key == Some(key) {
+        return;
+    }
+    state.effects_opacity_key = Some(key);
+    rf_glass::set_effects(
+        state.overlay,
+        rf_glass::GlassEffects {
+            opacity,
+            ..Default::default()
+        },
+    );
+    if hyper_debug() {
+        eprintln!("[hyper] effects opacity={opacity:.3} alpha={alpha} percent={percent}");
+    }
+}
+
+/// 主視窗 layered alpha 變化（hover/opacity 設定）時同步玻璃。
+fn hyper_apply_alpha(alpha: f32) {
+    let mut state = hyper_lock();
+    hyper_apply_effects_opacity_locked(&mut state, alpha);
+}
+
+/// watcher：引擎狀態非同步變化（Starting→Running/Failed）時更新
+/// HYPER_ACTIVE 並請求重繪，讓底版在真玻璃與自繪 fallback 間
+/// 即時切換，不必等下一次排程 render。detach 或新 attach 後
+/// 世代不符即退出。
+fn spawn_hyper_watcher(clock: isize, overlay: isize, generation: u64) {
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let ever_failed = {
+                let state = hyper_lock();
+                if state.overlay != overlay || state.generation != generation {
+                    return;
+                }
+                state.ever_failed
+            };
+            hyper_assert_zorder_locked(&hyper_lock());
+            let engine = rf_glass::state(overlay);
+            let active = match engine {
+                rf_glass::GlassState::Running => true,
+                rf_glass::GlassState::Starting => !ever_failed,
+                _ => false,
+            };
+            if HYPER_ACTIVE.swap(active, Ordering::Relaxed) != active {
+                if hyper_debug() {
+                    eprintln!("[hyper] watcher active={active} state={engine:?}");
+                }
+                // SAFETY: clock 為 GPUI 主視窗；rect null = 整窗失效。
+                unsafe { InvalidateRect(clock as HWND, std::ptr::null(), 0) };
+            }
+        }
+    });
+}
+
+fn detach_hyper_locked(state: &mut HyperState) {
+    if state.clock != 0 {
+        rf_glass::exclude_from_capture(state.clock, false);
+    }
+    if state.overlay != 0 {
+        rf_glass::detach(state.overlay);
+        // SAFETY: overlay 為我們建立的視窗，主執行緒銷毀。
+        unsafe { DestroyWindow(state.overlay as HWND) };
+        if hyper_debug() {
+            eprintln!("[hyper] detach overlay={:#x}", state.overlay);
+        }
+    }
+    state.clock = 0;
+    state.overlay = 0;
+    state.options_key = None;
+    state.lens_key = None;
+    state.follow_key = None;
+    state.logged_running = false;
+    state.effects_opacity_key = None;
+    state.generation += 1;
+    HYPER_ACTIVE.store(false, Ordering::Relaxed);
+}
+
+/// 同步 HyperGlass 矩形（GPUI point 座標，第一個主面板、第二個
+/// 預報列）；空陣列 detach（切換非 Hyper 樣式時無殘留）。
+pub fn sync_hyper_glass(window: &Window, rects: &[(f32, f32, f32, f32, f32)]) {
+    let Some(clock_hwnd) = hwnd_of(window) else {
+        return;
+    };
+    let clock = clock_hwnd as isize;
+    // 先讀 alpha 再取 HYPER 鎖，避免與 apply 路徑鎖序反轉。
+    let alpha = lock().alpha;
+    let mut state = hyper_lock();
+
+    if rects.is_empty() {
+        if state.overlay != 0 {
+            detach_hyper_locked(&mut state);
+        }
+        state.failed_at = None;
+        state.ever_failed = false;
+        return;
+    }
+
+    // 主視窗換了（理論上不換，防呆）：先 detach 舊的。
+    if state.clock != 0 && state.clock != clock {
+        detach_hyper_locked(&mut state);
+    }
+
+    let sf = window.scale_factor();
+    let to_device =
+        |r: &(f32, f32, f32, f32, f32)| (r.0 * sf, r.1 * sf, r.2 * sf, r.3 * sf, r.4 * sf);
+    let main = to_device(&rects[0]);
+    let forecast = rects.get(1).map(to_device);
+    let options_key = quantize(main);
+    let lens_key = forecast.map(quantize);
+
+    if state.overlay == 0 {
+        // 失敗退避：期間走自繪 fallback，不每幀重啟擷取。
+        if state
+            .failed_at
+            .is_some_and(|failed_at| failed_at.elapsed() < HYPER_RETRY_AFTER)
+        {
+            HYPER_ACTIVE.store(false, Ordering::Relaxed);
+            return;
+        }
+        let overlay = create_hyper_overlay();
+        if overlay == 0 {
+            state.failed_at = Some(Instant::now());
+            state.ever_failed = true;
+            HYPER_ACTIVE.store(false, Ordering::Relaxed);
+            return;
+        }
+        state.clock = clock;
+        state.overlay = overlay;
+        state.follow_key = None;
+        hyper_follow_locked(&mut state);
+        // 主視窗內容（翻頁卡/文字）不進螢幕擷取，避免玻璃折射
+        // 到自己的內容；detach 時解除。Session 擷取模式下截圖
+        // 仍可見；Affinity 模式（舊 Windows）視窗會自截圖消失，
+        // 為 rf-glass 擷取方式的已知副作用。
+        rf_glass::exclude_from_capture(clock, true);
+        let ok = rf_glass::attach_with(overlay, glass_options(main, sf));
+        if hyper_debug() {
+            eprintln!(
+                "[hyper] attach_with ok={ok} clock={clock:#x} overlay={overlay:#x} sf={sf} \
+                 main={main:?} forecast={forecast:?} state={:?} capture={:?} alpha={alpha}",
+                rf_glass::state(overlay),
+                rf_glass::capture_mode(),
+            );
+        }
+        if !ok {
+            detach_hyper_locked(&mut state);
+            state.failed_at = Some(Instant::now());
+            state.ever_failed = true;
+            return;
+        }
+        state.options_key = Some(options_key);
+        state.lens_key = None; // 強制下方送出 lens（或清除殘留）
+        state.failed_at = None;
+        state.generation += 1;
+        let generation = state.generation;
+        drop(state);
+        spawn_hyper_watcher(clock, overlay, generation);
+        state = hyper_lock();
+        if state.overlay != overlay {
+            return;
+        }
+    } else {
+        hyper_follow_locked(&mut state);
+        hyper_assert_zorder_locked(&state);
+        if state.options_key != Some(options_key) {
+            rf_glass::set_options(state.overlay, glass_options(main, sf));
+            state.options_key = Some(options_key);
+            if hyper_debug() {
+                eprintln!("[hyper] set_options main={main:?}");
+            }
+        }
+    }
+
+    // 預報列 lens（slot 0、固定 key、不動畫）。
+    if state.lens_key != lens_key {
+        match forecast {
+            Some(rect) => {
+                rf_glass::set_lens(
+                    state.overlay,
+                    0,
+                    Some(rf_glass::LensSpec {
+                        key: HYPER_FORECAST_LENS_KEY,
+                        rect: [rect.0, rect.1, rect.2, rect.3],
+                        clip: [rect.0, rect.1, rect.2, rect.3],
+                        radius: rect.4,
+                    }),
+                    false,
+                );
+            }
+            None => {
+                rf_glass::set_lens(state.overlay, 0, None, false);
+            }
+        }
+        state.lens_key = lens_key;
+        if hyper_debug() {
+            eprintln!("[hyper] set_lens forecast={forecast:?}");
+        }
+    }
+
+    // 效果不透明度（滑桿/alpha 變更時才實際送出）。
+    hyper_apply_effects_opacity_locked(&mut state, alpha);
+
+    // 本幀底版決策：Running 用真玻璃；Starting 僅首次（未曾
+    // 失敗）抑制自繪；Failed/Off 立即 fallback 自繪並 detach，
+    // 退避後重試（擷取環境可能恢復）。
+    match rf_glass::state(state.overlay) {
+        rf_glass::GlassState::Running => {
+            HYPER_ACTIVE.store(true, Ordering::Relaxed);
+            if hyper_debug() && !state.logged_running {
+                state.logged_running = true;
+                eprintln!(
+                    "[hyper] running capture={:?} alpha={alpha}",
+                    rf_glass::capture_mode()
+                );
+            }
+        }
+        rf_glass::GlassState::Starting => {
+            HYPER_ACTIVE.store(!state.ever_failed, Ordering::Relaxed);
+        }
+        failed @ (rf_glass::GlassState::Failed(_) | rf_glass::GlassState::Off) => {
+            if hyper_debug() {
+                eprintln!("[hyper] engine not running: {failed:?}; fallback + detach");
+            }
+            detach_hyper_locked(&mut state);
+            state.failed_at = Some(Instant::now());
+            state.ever_failed = true;
+        }
     }
 }

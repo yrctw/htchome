@@ -76,6 +76,34 @@ pub(crate) fn save_weather_cache(path: &Path, weather: &WeatherData) {
     }
 }
 
+/// FlipClock 資訊區幾何（設計單位，weather_area 座標）。
+/// weather_area top = root pt15 + 牌 mt-16 + 牌高142 = 141，
+/// 底版底 = 15 + 185 = 200，故底版底在 weather_area 座標
+/// 為 59（weather_area 高72，底13在底版外）。
+/// 前版右欄靠 GPUI 預設行高（約字級1.4倍）累積：日期
+/// 14 行高約20 + mb7 + 溫度 mt-4 + 溫度34 行高約49，
+/// 自 top-8 起算溫度盒底約64、墨跡底約56（距底版底僅
+/// 約3，使用者截圖溫度貼底）。現固定行高為原版 WPF
+/// 約1.2倍並收緊邊距：溫度盒底 49、距底版底10；
+/// 高低溫盒底 39；附加列 41..57 完整在底版內
+/// （前版 48..72 跨底版底、濕度被底緣切半）。
+#[cfg(test)]
+const FLIP_BASE_BOTTOM: f32 = 59.0;
+const FLIP_RIGHT_TOP: f32 = -8.0;
+const FLIP_DATE_LINE_H: f32 = 17.0;
+const FLIP_DATE_MB: f32 = 5.0;
+const FLIP_TEMP_MT: f32 = -6.0;
+const FLIP_TEMP_LINE_H: f32 = 41.0;
+const FLIP_HL_MT: f32 = 3.0;
+const FLIP_HL_LINE_H: f32 = 14.0;
+const FLIP_DETAIL_TOP: f32 = 41.0;
+const FLIP_DETAIL_H: f32 = 16.0;
+/// 預報列高76；內容 = 星期行高14 + 圖示50/mt-4 +
+/// 高低溫行高15/mt-8 = 67，置中後上下各留4.5。
+const FLIP_FORECAST_H: f32 = 76.0;
+#[cfg(test)]
+const FLIP_FORECAST_CONTENT_H: f32 = 14.0 + (50.0 - 4.0) + (15.0 - 8.0);
+
 struct FlipClockView {
     shared: Entity<SharedState>,
     weather: Option<WeatherData>,
@@ -288,17 +316,28 @@ impl FlipClockView {
 
     fn forecast_row(&self, scale: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let mut row = div()
-            .flex()
+            .relative()
             .w(px(300.0 * scale))
-            .h(px(76.0 * scale))
+            .h(px(FLIP_FORECAST_H * scale))
             .bg(rgba(0x00000066))
             .rounded(px(12.0 * scale)); // 四角圓角（原僅下圓角，上方直角與其他樣式不一致）
+        // 分隔線絕對定位於等寬欄界（75/150/225），與其他
+        // 樣式預報列一致（見 styles::forecast_divider_centers）；
+        // 前版流程內分隔線吃欄寬，間距與欄位不一致。
+        for center in styles::forecast_divider_centers(300.0, 4) {
+            row = row.child(
+                div()
+                    .absolute()
+                    .left(px((center - 0.5) * scale))
+                    .top(px(0.0))
+                    .w(px(1.0))
+                    .h_full()
+                    .bg(rgba(0x5e5e5ecc)),
+            );
+        }
         // 原版 ForecastPanel 依序填入 ForecastList[1..=4]（明天起四天）；
         // ForecastItem.Order（1,3,0,2）只決定圖示翻轉動畫延遲，非資料順序。
         for slot in 0..4usize {
-            if slot > 0 {
-                row = row.child(div().w(px(1.0)).h_full().bg(rgba(0x5e5e5ecc)));
-            }
             let index = slot + 1;
             let day = self
                 .weather
@@ -311,14 +350,23 @@ impl FlipClockView {
             };
             let mut cell = div()
                 .id(SharedString::from(format!("forecast-{slot}")))
-                .flex_1()
+                .absolute()
+                .left(px(75.0 * slot as f32 * scale))
+                .top(px(0.0))
+                .w(px(75.0 * scale))
+                .h_full()
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
                 .text_color(rgb(0xd3d3d3))
                 .cursor_pointer()
-                .child(div().text_size(px(11.0 * scale)).child(label));
+                .child(
+                    div()
+                        .text_size(px(11.0 * scale))
+                        .line_height(px(14.0 * scale))
+                        .child(label),
+                );
             match day {
                 Some(day) => {
                     let tooltip = format!("{}\n點擊開啟預報網頁", day.text);
@@ -342,6 +390,7 @@ impl FlipClockView {
                         .child(
                             div()
                                 .text_size(px(12.0 * scale))
+                                .line_height(px(15.0 * scale))
                                 .mt(px(-8.0 * scale))
                                 .child(format!(
                                     "{}°/{}°",
@@ -559,8 +608,7 @@ impl Render for FlipClockView {
                         .id("humidity-panel")
                         .flex()
                         .items_center()
-                        .justify_end()
-                        .mt(px(-3.0 * scale))
+                        .justify_start()
                         .tooltip(animation::tooltip_view(format!(
                             "濕度: {humidity}%\n風速: {wind_label}"
                         )))
@@ -583,16 +631,15 @@ impl Render for FlipClockView {
                         .id("wind-speed-panel")
                         .flex()
                         .items_center()
-                        .justify_end()
-                        .mt(px(-3.0 * scale))
+                        .justify_start()
                         .tooltip(animation::tooltip_view(format!(
                             "風速: {wind_label}\n濕度: {humidity}%"
                         )))
                         .child(
                             img(SharedString::from(format!("weather/wind_lvl{level}.png")))
-                                .w(px(42.0 * scale))
-                                .h(px(36.0 * scale))
-                                .mt(px(-10.0 * scale)),
+                                .w(px(20.0 * scale))
+                                .h(px(17.0 * scale))
+                                .mr(px(3.0 * scale)),
                         )
                         .child(div().text_size(px(12.0 * scale)).child(wind_label))
                 }
@@ -604,7 +651,7 @@ impl Render for FlipClockView {
             // 原版右欄 Margin 0,118,7,0；右側留 18 避免 Windows
             // 較寬字型度量使溫度/高低溫跑出底板右緣。
             .right(px(18.0 * scale))
-            .top(px(-8.0 * scale))
+            .top(px(FLIP_RIGHT_TOP * scale))
             .flex()
             .flex_col()
             .items_end()
@@ -612,30 +659,38 @@ impl Render for FlipClockView {
             .child(
                 div()
                     .text_size(px(14.0 * scale))
-                    .mb(px(7.0 * scale))
+                    .line_height(px(FLIP_DATE_LINE_H * scale))
+                    .mb(px(FLIP_DATE_MB * scale))
                     .child(date_label),
             );
         if show_weather_grid {
             let mut temp_row = div()
                 .flex()
                 .items_start()
-                .mt(px(-4.0 * scale))
-                .child(div().text_size(px(34.0 * scale)).child(temp_label));
+                .mt(px(FLIP_TEMP_MT * scale))
+                .child(
+                    div()
+                        .text_size(px(34.0 * scale))
+                        .line_height(px(FLIP_TEMP_LINE_H * scale))
+                        .child(temp_label),
+                );
             if settings.show_high_low {
                 temp_row = temp_row.child(
                     div()
                         .flex()
                         .flex_col()
                         .ml(px(5.0 * scale))
+                        .mt(px(FLIP_HL_MT * scale))
                         .text_size(px(12.0 * scale))
+                        .line_height(px(FLIP_HL_LINE_H * scale))
                         .child(div().child(format!("H: {high_label}")))
                         .child(div().child(format!("L: {low_label}"))),
                 );
             }
             right_column = right_column.child(temp_row);
-            if let Some(detail) = detail_element {
-                right_column = right_column.child(detail);
-            }
+            // 附加資訊改放左欄狀況下方空位（見 weather_area
+            // 組裝處）；前版接在右欄高低溫下方，風速列溢出
+            // 到預報列上方重疊（截圖驗證）。
         }
 
         // 天氣區（原版 WeatherGrid / SetupLocationTextBlock）。
@@ -664,7 +719,7 @@ impl Render for FlipClockView {
                         .child(div().text_size(px(16.0 * scale)).child(location_label))
                         .child(
                             div()
-                                .mt(px(5.0 * scale))
+                                .mt(px(3.0 * scale))
                                 .text_size(px(13.0 * scale))
                                 .max_w(px(100.0 * scale))
                                 .child(condition_label),
@@ -697,6 +752,22 @@ impl Render for FlipClockView {
                             .h(px(138.0 * scale)),
                         ),
                 );
+        }
+        if let Some(detail) = detail_element {
+            // 左欄狀況下方空位（weather_area 座標 top41、
+            // 高16、底57，完整在底版底59內；前版 top48
+            // 高24 跨底版底，濕度/風速被底緣切半）。
+            weather_area = weather_area.child(
+                div()
+                    .absolute()
+                    .left(px(7.0 * scale))
+                    .top(px(FLIP_DETAIL_TOP * scale))
+                    .h(px(FLIP_DETAIL_H * scale))
+                    .flex()
+                    .items_center()
+                    .text_color(rgb(0xffffff))
+                    .child(detail),
+            );
         }
         weather_area = weather_area.child(right_column);
 
@@ -1176,4 +1247,24 @@ fn main() {
 
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::assertions_on_constants)]
+    fn flip_info_and_forecast_within_base() {
+        // 右欄：溫度盒底距底版底（weather_area 座標59）
+        // 至少8、高低溫盒底不超出溫度盒底、附加列完整
+        // 在底版內、預報內容不超出預報列高。
+        let temp_top = FLIP_RIGHT_TOP + FLIP_DATE_LINE_H + FLIP_DATE_MB + FLIP_TEMP_MT;
+        let temp_bottom = temp_top + FLIP_TEMP_LINE_H;
+        assert!(temp_bottom <= FLIP_BASE_BOTTOM - 8.0);
+        let hl_bottom = temp_top + FLIP_HL_MT + FLIP_HL_LINE_H * 2.0;
+        assert!(hl_bottom <= temp_bottom);
+        assert!(FLIP_DETAIL_TOP + FLIP_DETAIL_H <= FLIP_BASE_BOTTOM);
+        assert!(FLIP_FORECAST_CONTENT_H <= FLIP_FORECAST_H);
+    }
 }

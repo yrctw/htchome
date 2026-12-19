@@ -54,9 +54,9 @@ use std::time::Instant;
 
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike, Weekday};
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, AssetSource as _, Context, Div, IntoElement,
-    ObjectFit, ParentElement as _, Render, RenderImage, SharedString, Styled as _, Window, div,
-    img, prelude::*, px, rgb, rgba,
+    Animation, AnimationExt as _, AnyElement, App, AssetSource as _, BoxShadow, Context, Div,
+    IntoElement, ObjectFit, ParentElement as _, Render, RenderImage, SharedString, Styled as _,
+    Window, div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba,
 };
 use htchome_core::settings::ClockSettings;
 use htchome_core::weather::{TemperatureScale, WeatherState, WindSpeedScale};
@@ -1142,7 +1142,10 @@ impl TabGeometry {
 }
 
 fn digit_img(geom: &TabGeometry, digit: u32, sx: f32, sy: f32) -> gpui::Img {
-    img(SharedString::from(geom.digit_path(digit)))
+    let path = geom.digit_path(digit);
+    // 淺色乳白玻璃葉片配原版深色數字（參考圖），不反色。
+    let image = img(SharedString::from(path));
+    image
         .w(gpui::px(geom.digit_w * sx))
         .h(gpui::px(geom.digit_h * sy))
         .object_fit(ObjectFit::Fill)
@@ -1186,6 +1189,162 @@ fn digit_half(
         .child(digit_pair(geom, value, hide_left, sx, sy).mt(gpui::px(offset * sy)))
 }
 
+/// 翻頁牌面/底版材質。Classic 為原版 flip_bg/黑底；
+/// Glass 為新增樣式（GlassFlipClock /
+/// GlassWideFlipClock）：版面幾何與 Sense4/Sense4Wide
+/// 完全相同，只換材質。依使用者 2026-12-19 提供的 HTC
+/// Sense 經典玻璃時鐘參考圖量測（272x453）：底版近乎透明
+/// （背景藍天/太陽直接透出，僅細亮邊框與極淡白漸層），
+/// 葉片乳白半透明毛玻璃（上半近白 251-255、近鉸鏈約
+/// 237、鉸鏈亮線 255、下半頂 248-255 漸至底部 197-206），
+/// 數字近黑（17-28）。GPUI 0.3.0 無 backdrop blur/折射，
+/// 以半透明漸層+邊緣高光近似，不宣稱真模糊。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CardMaterial {
+    #[default]
+    Classic,
+    Glass,
+    /// 真玻璃底版（HyperGlass 系列）：葉片同 Glass 自繪，
+    /// 底版由平台原生玻璃 view 繪製（macOS NSGlassEffectView），
+    /// 不可用時 fallback Glass 自繪底版。
+    HyperGlass,
+}
+
+/// Liquid Glass 底版/牌面共用渲染（設計座標，scale 已含
+/// Widget Size 與 design_scale）。`leaf` 為翻頁牌面：乳白
+/// 半透明毛玻璃（上亮下灰）；底版近乎透明淺玻璃（淡白
+/// 漸層+細亮邊框+頂部高光，桌面背景透出），底部加極淡
+/// 深藍 tint 幫助白字在彩色背景可讀（GPUI 無文字陰影）。
+/// 底版輕微投影（Sense4/Sense4Wide/Glass 四樣式共用，
+/// 使用者 2026-12-19 要求）：擴散範圍控制在約 2 設計單位
+/// （offset 1 + blur 2），接近視窗邊緣處陰影完整淡出、不被
+/// 裁切、無邊界感；範圍小故 alpha 略提高維持存在感。GPUI
+/// box-shadow 依元素圓角形狀模糊，不會在四角露出灰角
+/// （假投影層的舊問題）。
+pub fn panel_shadow(scale: f32) -> Vec<BoxShadow> {
+    vec![
+        BoxShadow::new(
+            gpui::px(0.0),
+            gpui::px(1.0 * scale),
+            // 顏色加深（使用者 2026-12-19）：alpha
+            // 0x59 -> 0x80，擴散範圍不變。
+            rgba(0x00000080).into(),
+        )
+        .blur_radius(gpui::px(2.0 * scale)),
+    ]
+}
+
+pub fn glass_panel(
+    scale: f32,
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+    leaf: bool,
+) -> Div {
+    let px = move |v: f32| gpui::px(v * scale);
+    if leaf {
+        // 乳白毛玻璃：垂直漸層上半近白、下半漸灰（量測
+        // 251 -> 237 -> 鉸鏈 255 -> 248 -> 底部約 200），
+        // alpha 約 0.88-0.94 保留半透明感；斜向光澤帶在
+        // 上半，底部內陰影營造厚度，外加柔和投影層。
+        return div()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(width))
+            .h(px(height))
+            // 投影（參考圖葉片柔和落影）：GPUI box-shadow 依
+            // 圓角形狀模糊；前版偏移假投影層在四角露出灰角
+            // （使用者截圖），已移除。
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(radius))
+                    .overflow_hidden()
+                    // 僅底部落影（使用者 2026-12-19：四角清除
+                    // 乾淨 + 葉片底部加陰影）：負 spread 抵銷
+                    // blur 的左右擴散（側邊擴散 = blur+spread
+                    // = 0），offset 向下使上緣陰影藏在葉片後，
+                    // 僅底部露出約 4 設計單位落影並向圓角淡出；
+                    // 上角/左右外 alpha 恆為 0，不重蹈灰角。
+                    .shadow(vec![
+                        BoxShadow::new(px(0.0), px(1.6), rgba(0x0a1a2a2e).into())
+                            .blur_radius(px(1.3))
+                            .spread_radius(px(-1.3)),
+                    ])
+                    .border_1()
+                    .border_color(rgba(0xf4f8fc66))
+                    .bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(rgba(0xfffffff2), 0.0),
+                        linear_color_stop(rgba(0xd8dde2e6), 1.0),
+                    ))
+                    // 下半灰化：鉸鏈以下漸至底部約 #c8ccce。
+                    .child(div().absolute().inset_0().bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(rgba(0x5a646e00), 0.48),
+                        linear_color_stop(rgba(0x5a646e4d), 1.0),
+                    )))
+                    // 上半光澤：左上亮、向右下消散（參考圖上半反光）。
+                    .child(div().absolute().inset_0().bg(linear_gradient(
+                        118.0,
+                        linear_color_stop(rgba(0xffffff59), 0.0),
+                        linear_color_stop(rgba(0xffffff00), 0.5),
+                    )))
+                    // 頂緣亮線。
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(radius))
+                            .right(px(radius))
+                            .top(px(0.0))
+                            .h(px(1.2))
+                            .bg(rgba(0xffffff99)),
+                    ),
+            );
+    }
+    // 底版：近乎透明（alpha 0.08-0.16 白漸層），背景透出；
+    // 細邊框（參考圖若有似無；淡藍灰 #dcebf8@59 約 35%、
+    // 頂部高光 #eaf2fa@66，依使用者回饋柔和化，避免生硬亮白描邊）。
+    div()
+        .absolute()
+        .left(px(left))
+        .top(px(top))
+        .w(px(width))
+        .h(px(height))
+        .rounded(px(radius))
+        .overflow_hidden()
+        .shadow(panel_shadow(scale))
+        .border_1()
+        .border_color(rgba(0xdcebf859))
+        .bg(linear_gradient(
+            180.0,
+            linear_color_stop(rgba(0xffffff29), 0.0),
+            linear_color_stop(rgba(0xffffff14), 1.0),
+        ))
+        // 陰影只套底版外圈（panel_shadow，使用者 2026-12-19）：
+        // 底版中間不加 tint/內部陰影層。
+        // 斜向微光澤。
+        .child(div().absolute().inset_0().bg(linear_gradient(
+            118.0,
+            linear_color_stop(rgba(0xffffff1f), 0.0),
+            linear_color_stop(rgba(0xffffff00), 0.55),
+        )))
+        // 頂緣亮線。
+        .child(
+            div()
+                .absolute()
+                .left(px(radius))
+                .right(px(radius))
+                .top(px(0.0))
+                .h(px(1.2))
+                .bg(rgba(0xeaf2fa66)),
+        )
+}
+
 /// 渲染一個 FlipTab（含翻頁動畫）。相位由狀態機以目前時間計算
 /// （display link 每幀重繪），不依賴 GPUI 動畫元素狀態，hover/選單等
 /// 祖先元素變化不會讓翻頁重啟或顯示錯誤值。
@@ -1195,7 +1354,7 @@ pub fn flip_tab(
     show_ampm: Option<bool>,
     scale: f32,
 ) -> AnyElement {
-    flip_tab_scaled(tab, sense4, show_ampm, scale, 1.0)
+    flip_tab_scaled(tab, sense4, show_ampm, scale, 1.0, CardMaterial::Classic)
 }
 
 /// 轉軸幾何（設計座標，129x142 牌面）：原版 Divider Width=112
@@ -1214,7 +1373,13 @@ pub fn flip_tab_scaled(
     show_ampm: Option<bool>,
     scale: f32,
     design_scale: f32,
+    material: CardMaterial,
 ) -> AnyElement {
+    // 葉片一律與 Sense4 一致（原版 flip_bg）：Glass 系列
+    // 依使用者 2026-12-19 指示，HyperGlass 葉片真玻璃試做
+    // 已撤回（翻頁太醜），真玻璃只套底版。
+    let glass = false;
+    let _ = material;
     let scale = scale * design_scale;
     let px = move |v: f32| gpui::px(v * scale);
     let geom = TabGeometry::new(sense4);
@@ -1230,11 +1395,11 @@ pub fn flip_tab_scaled(
 
     // 靜態底層：上半為新值、下半為舊值（原版 Flip 時只換 Top 圖，
     // Bottom 圖在 FlipAnimCompleted 才換；下半葉展開後覆蓋舊值）。
-    let mut element = div()
-        .relative()
-        .w(px(129.0))
-        .h(px(142.0))
-        .child(
+    let mut element = div().relative().w(px(129.0)).h(px(142.0));
+    element = if glass {
+        element.child(glass_panel(scale, 9.2, 5.9, 112.0, 123.6, 11.0, true))
+    } else {
+        element.child(
             img("flip/flip_bg.png")
                 .absolute()
                 .inset_0()
@@ -1242,6 +1407,8 @@ pub fn flip_tab_scaled(
                 .h(px(142.0))
                 .object_fit(ObjectFit::Fill),
         )
+    };
+    element = element
         .child(
             digit_half(&geom, to, hide_left, true, scale, scale)
                 .absolute()
@@ -1312,7 +1479,18 @@ pub fn flip_tab_scaled(
                 .top(px(seam + strip_geom.y_top))
                 .w(px(strip_w))
                 .h(px(height))
-                .overflow_hidden()
+                .overflow_hidden();
+            // 自由邊 strip 以葉片圓角裁切（使用者 2026-12-19：
+            // 四角清除乾淨）：明暗/鏡面覆蓋層為方角矩形，
+            // 不裁切會在翻動葉片兩角露出灰角。
+            if i == FLIP_STRIPS - 1 {
+                strip = if top_half {
+                    strip.rounded_t(px(11.0 * wscale))
+                } else {
+                    strip.rounded_b(px(11.0 * wscale))
+                };
+            }
+            let mut strip = strip
                 .child(
                     div()
                         .absolute()
@@ -1321,15 +1499,40 @@ pub fn flip_tab_scaled(
                         .w(px(strip_w))
                         .h(px(leaf_h * sy))
                         .overflow_hidden()
-                        .child(
+                        .child(if glass {
+                            // 玻璃葉片切片：與靜止牌面同一漸層，
+                            // 依 strip 來源位置偏移對齊，翻動時
+                            // 明暗/光澤連貫；圓角僅在牌上下緣
+                            // 露出，其餘被 strip 裁切。
+                            div()
+                                .absolute()
+                                .left(px(0.2 * wscale))
+                                .top(px((5.9 - bg_top) * sy))
+                                .w(px(112.0 * wscale))
+                                .h(px(123.6 * sy))
+                                .rounded(px(11.0 * wscale))
+                                .overflow_hidden()
+                                .bg(linear_gradient(
+                                    180.0,
+                                    linear_color_stop(rgba(0xfffffff2), 0.0),
+                                    linear_color_stop(rgba(0xd8dde2e6), 1.0),
+                                ))
+                                .child(div().absolute().inset_0().bg(linear_gradient(
+                                    118.0,
+                                    linear_color_stop(rgba(0xffffff59), 0.0),
+                                    linear_color_stop(rgba(0xffffff00), 0.55),
+                                )))
+                                .into_any_element()
+                        } else {
                             img("flip/flip_bg.png")
                                 .absolute()
                                 .left(px(-9.0 * wscale))
                                 .top(px(-bg_top * sy))
                                 .w(px(129.0 * wscale))
                                 .h(px(142.0 * sy))
-                                .object_fit(ObjectFit::Fill),
-                        )
+                                .object_fit(ObjectFit::Fill)
+                                .into_any_element()
+                        })
                         .child(
                             digit_half(
                                 &geom,
@@ -1349,13 +1552,29 @@ pub fn flip_tab_scaled(
                 .child(
                     div()
                         .absolute()
-                        .left(px(0.0))
+                        .left(px(1.0))
                         .top(px(strip_geom.shade_top))
-                        .w(px(strip_w))
+                        .w(px(strip_w - 2.0))
                         .h(px(strip_geom.base_height))
                         .bg(rgb(0x000000))
                         .opacity(shade),
                 );
+            if glass {
+                // 玻璃鏡面反射：葉片轉動時光澤掃過，sin 越大
+                // （越接近水平）越亮；只覆非重疊區避免雙重疊加。
+                let specular = (0.02 + 0.12 * sin)
+                    * (0.45 + 0.55 * (strip_geom.s0 + strip_geom.base_s1) / (2.0 * leaf_h));
+                strip = strip.child(
+                    div()
+                        .absolute()
+                        .left(px(1.0))
+                        .top(px(strip_geom.shade_top))
+                        .w(px(strip_w - 2.0))
+                        .h(px(strip_geom.base_height))
+                        .bg(rgb(0xffffff))
+                        .opacity(specular),
+                );
+            }
             // 自由邊高光（最外側 strip 的外緣 1.2 設計單位）。
             if i == FLIP_STRIPS - 1 && sin > 0.05 {
                 let highlight = div()
@@ -1364,7 +1583,7 @@ pub fn flip_tab_scaled(
                     .w(px(strip_w))
                     .h(px(1.2))
                     .bg(rgb(0xffffff))
-                    .opacity(0.35 * sin);
+                    .opacity(if glass { 0.65 * sin } else { 0.35 * sin });
                 strip = strip.child(if top_half {
                     highlight.top(px(0.0))
                 } else {
@@ -1384,6 +1603,42 @@ pub fn flip_tab_scaled(
                 .bg(rgb(0x000000))
                 .opacity(0.22 + 0.30 * sin),
         );
+        if glass {
+            // 玻璃鉸鏈亮線：與葉片邊緣高光協調。
+            element = element.child(
+                div()
+                    .absolute()
+                    .left(px(9.2))
+                    .top(px(seam - 1.5))
+                    .w(px(112.0))
+                    .h(px(1.0))
+                    .bg(rgb(0xffffff))
+                    .opacity(0.30 + 0.25 * sin),
+            );
+        }
+    } else if glass {
+        // 靜止玻璃牌鉸鏈：上亮線 + 下暗線，標示上下葉分界。
+        element = element
+            .child(
+                div()
+                    .absolute()
+                    .left(px(9.2))
+                    .top(px(seam - 1.0))
+                    .w(px(112.0))
+                    .h(px(1.0))
+                    .bg(rgb(0xffffff))
+                    .opacity(0.55),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(9.2))
+                    .top(px(seam))
+                    .w(px(112.0))
+                    .h(px(1.0))
+                    .bg(rgb(0x000000))
+                    .opacity(0.18),
+            );
     }
 
     if !sense4 {
@@ -1406,8 +1661,10 @@ pub fn flip_tab_scaled(
     if let Some(is_pm) = show_ampm {
         // am/pm 資產 32x16，同樣須給高度，否則以 intrinsic
         // 邏輯尺寸（16x8）繪製而非原版寬 20。
+        let ampm_path = if is_pm { "flip/pm.png" } else { "flip/am.png" };
+        let ampm_image = img(ampm_path);
         element = element.child(
-            img(if is_pm { "flip/pm.png" } else { "flip/am.png" })
+            ampm_image
                 .absolute()
                 .left(px(geom.ampm_left))
                 .top(px(geom.ampm_top))
@@ -1912,11 +2169,12 @@ fn rain_wiper(elapsed_secs: f32, scales: OverlayScales) -> Option<AnyElement> {
 /// （見 WIPER_ELEMENT_SCALE），避免刷臂長度誇張超出視窗。
 const FX_ELEMENT_SCALE: f32 = 1.25;
 const WIPER_ELEMENT_SCALE: f32 = 1.125;
-/// overlay 整體以畫面（視窗）中心為基準縮放（使用者先要求
-/// 放大 125% 修雲朵過小/截斷/稀疏，再要求縮小為該版的 90%，
-/// 故 1.25*0.9=1.125）：元素尺寸與分佈位置都以視窗中心為
-/// 原點等比縮放，跟隨 Widget Size 的比例關係不變。
-const FX_CENTER_SCALE: f32 = 1.125;
+/// overlay 整體以畫面（視窗）中心為基準縮放（歷程：放大
+/// 125% 修雲朵過小/截斷/稀疏 -> 縮小為該版 90%（1.125）->
+/// 2026-12-19 使用者要求再縮小為當時的 80%，故 1.125*0.8
+/// =0.9；元素總倍率 1.25*0.9=1.125）：元素尺寸與分佈位置
+/// 都以視窗中心為原點等比縮放，跟隨 Widget Size 比例不變。
+const FX_CENTER_SCALE: f32 = 0.9;
 
 /// overlay 幾何：設計座標 500x280 換算到實際像素的仿射參數。
 /// 實際座標 = 設計座標 * pos + off，其中 pos 已含中心放大
@@ -1962,12 +2220,12 @@ const PARTICLE_X_RANGE: (f32, f32) = (10.0, 490.0);
 /// 像素：樞紐設計座標 (250,-5) 經中心放大換算後 x 恆在視窗
 /// 中心；邊長 540 以中心縮放前的比例 * WIPER_ELEMENT_SCALE
 /// 再 +12.5%（同步但不跟全幅中心縮放，避免刷臂誇張超出
-/// 視窗），並隨整體縮小 90% 同步 *0.9（臂長約牌高 1.27
-/// 倍），方圖中心對齊樞紐。
+/// 視窗），並隨整體縮放同步 *0.72（=0.9*0.8，臂長約牌高
+/// 1.01 倍），方圖中心對齊樞紐。
 fn wiper_geometry(scales: OverlayScales) -> (f32, f32, f32, f32, f32) {
     let pivot_x = scales.x(250.0);
     let pivot_y = scales.y(-5.0);
-    let side = 540.0 * (scales.pos_x / FX_CENTER_SCALE) * WIPER_ELEMENT_SCALE * 1.125 * 0.9;
+    let side = 540.0 * (scales.pos_x / FX_CENTER_SCALE) * WIPER_ELEMENT_SCALE * 1.125 * 0.72;
     (
         pivot_x,
         pivot_y,
@@ -2288,25 +2546,25 @@ mod tests {
     #[test]
     fn overlay_scales_follow_widget_size() {
         // Sense4 400x292、Widget Size 130%：中心縮放前位置比例
-        // 1.3*400/500=1.04，overlay 以視窗中心縮放 112.5%
-        // （125% 版的 90%）後 pos_x=1.17、元素尺寸
-        // 1.04*1.25*1.125=1.4625；設計中心
+        // 1.3*400/500=1.04，overlay 以視窗中心縮放 90%
+        // （前版 112.5% 的 80%，2026-12-19 使用者要求）後
+        // pos_x=0.936、元素尺寸 1.04*1.25*0.9=1.17；設計中心
         // (250,140) 恆對齊視窗中心 (260, 189.8)。
         let s = overlay_scales(1.3, 400.0, 292.0);
-        assert!((s.pos_x - 1.17).abs() < 1e-6);
-        assert!((s.size - 1.4625).abs() < 1e-6);
-        assert!((FX_CENTER_SCALE - 1.125).abs() < 1e-6);
+        assert!((s.pos_x - 0.936).abs() < 1e-6);
+        assert!((s.size - 1.17).abs() < 1e-6);
+        assert!((FX_CENTER_SCALE - 0.9).abs() < 1e-6);
         assert!((s.x(250.0) - 400.0 * 1.3 / 2.0).abs() < 1e-4);
         assert!((s.y(140.0) - 292.0 * 1.3 / 2.0).abs() < 1e-4);
-        // 粒子分佈經中心放大後超出視窗兩側（覆蓋全幅且雲邊
-        // 在視窗外羽化淡出，不在邊界硬切）。
-        assert!(s.x(PARTICLE_X_RANGE.0) < 0.0);
-        assert!(s.x(PARTICLE_X_RANGE.1) > 400.0 * 1.3);
+        // 粒子分佈經中心縮小 80% 後落在視窗內（雲 sprite
+        // 本身寬，邊緣仍可達視窗邊並羽化淡出，不硬切）。
+        assert!(s.x(PARTICLE_X_RANGE.0) > 0.0);
+        assert!(s.x(PARTICLE_X_RANGE.1) < 400.0 * 1.3);
         let (pivot_x, _, side, left, _) = wiper_geometry(s);
         assert!((pivot_x - 400.0 * 1.3 / 2.0).abs() < 1e-4);
-        // 雨刷臂長約牌高（194*1.3）的 1.27 倍（125% 版同步
-        // 縮小 10%）：同步縮放但不誇張。
-        assert!((side / 2.0 / (194.0 * 1.3) - 1.268).abs() < 0.02);
+        // 雨刷臂長約牌高（194*1.3）的 1.01 倍（前版 1.27
+        // 倍的 80%，與整體同步縮小）。
+        assert!((side / 2.0 / (194.0 * 1.3) - 1.014).abs() < 0.02);
         assert!((left - (pivot_x - side / 2.0)).abs() < 1e-4);
         // 20% / 100% / 200%：中心對齊與放大比例不變（跟隨
         // Widget Size 等比），樞紐恆在視窗中心。
@@ -2314,14 +2572,14 @@ mod tests {
             let s = overlay_scales(widget, 400.0, 292.0);
             assert!((s.x(250.0) - 400.0 * widget / 2.0).abs() < 1e-4);
             assert!((s.y(140.0) - 292.0 * widget / 2.0).abs() < 1e-4);
-            assert!((s.size / (widget * 400.0 / 500.0) - 1.40625).abs() < 1e-6);
+            assert!((s.size / (widget * 400.0 / 500.0) - 1.125).abs() < 1e-6);
             let (pivot_x, _, _, _, _) = wiper_geometry(s);
             assert!((pivot_x - 400.0 * widget / 2.0).abs() < 1e-4);
         }
-        // FlipClock/Modern/Wide 500 寬：pos = Widget Size * 1.125，
-        // 元素尺寸 = Widget Size * 1.40625，中心對齊。
+        // FlipClock/Modern/Wide 500 寬：pos = Widget Size * 0.9，
+        // 元素尺寸 = Widget Size * 1.125，中心對齊。
         let s = overlay_scales(1.3, 500.0, 280.0);
-        assert!((s.pos_x - 1.4625).abs() < 1e-6 && (s.size - 1.828125).abs() < 1e-6);
+        assert!((s.pos_x - 1.17).abs() < 1e-6 && (s.size - 1.4625).abs() < 1e-6);
         assert!((s.x(250.0) - 325.0).abs() < 1e-4);
     }
 

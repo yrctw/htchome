@@ -4,7 +4,7 @@
 目標功能與介面與原版一模一樣，並可編譯成 macOS ARM64 與 x86_64 的 .app。
 原版目錄不修改；本目錄為全新專案。
 
-> **目前進度：第二階段（Clock 補齊）。** Clock 8 種樣式、Options 視窗、右鍵選單、
+> **目前進度：第二階段（Clock 補齊）。** Clock 13 種樣式（原版 8 種 + Sense4Wide、Glass、GlassWide、HyperGlass、HyperGlassWide 五種新增；HyperGlass 底版為平台真玻璃，macOS 26+ NSGlassEffectView，Windows 以 rf-glass（MIT，見 NOTICE.md）擷取+shader overlay 實作、失敗 fallback 自繪 Glass；玻璃效果只由樣式決定，無 Aero 開關，另有 HyperGlass 效果濃度滑桿）、Options 視窗、右鍵選單、
 > 翻頁/天氣動畫與音效、MSN/OpenMeteo/Wttr 三家天氣供應商、置頂/Pin/透明度/縮放/
 > 位置記憶/開機啟動/menu bar 圖示皆已實作；Weather / News / Photos 仍為骨架。
 > 完整對照、已知差異與未完成清單見 [PARITY.md](PARITY.md)；
@@ -16,6 +16,7 @@
 v3-rust/
 ├── Cargo.toml                  # workspace
 ├── PARITY.md                   # 與原版逐項對照的驗收清單（完成狀態）
+├── NOTICE.md                   # 第三方授權標示（Windows rf-glass，MIT）
 ├── assets/                     # 複製自原版的 png/字型/ico（來源與授權見 assets/NOTICE.md）
 ├── scripts/build-release.sh     # 一鍵封裝（四平台，見「一鍵封裝」）
 ├── scripts/package-macos.sh     # macOS 雙架構 + Universal .app 打包
@@ -24,7 +25,7 @@ v3-rust/
 └── crates/
     ├── htchome-core/           # 共用核心：設定、天氣模型、三家天氣供應商
     ├── htchome-ui/             # 共用 GPUI 元件與嵌入資產
-    ├── htchome-clock/          # Clock widget（8 樣式 + Options + 動畫 + 平台整合）
+    ├── htchome-clock/          # Clock widget（13 樣式 + Options + 動畫 + 平台整合）
     ├── htchome-weather/        # Weather widget（骨架）
     ├── htchome-news/           # News widget（骨架）
     └── htchome-photos/         # Photos widget（骨架）
@@ -162,9 +163,17 @@ Clock 其他行為（2026-12-19）：翻頁/天氣動畫以 display link
 append）；Pin 僅禁止拖曳，點選時鐘會浮到其他視窗之上
 （永遠置頂開啟時維持最上層）；設定→一般→外觀的自訂字型只
 套用時鐘資訊文字（日期、氣溫、地點、天氣資訊等），不套用
-設定視窗，下拉選單每項附該字型的預覽樣本。
+設定視窗，下拉選單每項附該字型的預覽樣本。HyperGlass/
+HyperGlassWide 另有「HyperGlass 效果濃度」滑桿（設定
+`hyper_glass_opacity` 0..1、預設 0，GPUI 深藍灰 tint 疊層，
+兩平台一致，調高提高亮背景下白字可視度）。Sense4Wide/
+GlassWide/HyperGlassWide 溫度單位為 ℃/℉ 半字級上標
+（其他樣式維持 °），天氣圖示放大至 192 並左移、高低溫
+與大溫度同行底部對齊；FlipClock/ModernFlipClock 溫度
+上移不再貼底，Modern 預報展開視窗高 320。
 
 ## 授權
 
 Apache License 2.0（與原專案相同），見 [LICENSE](LICENSE)；
-複製資源的來源標示見 [assets/NOTICE.md](assets/NOTICE.md)。
+複製資源的來源標示見 [assets/NOTICE.md](assets/NOTICE.md)；
+Windows HyperGlass 使用的 rf-glass（MIT）標示見 [NOTICE.md](NOTICE.md)。

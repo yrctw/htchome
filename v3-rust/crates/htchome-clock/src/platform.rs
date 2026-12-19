@@ -104,12 +104,20 @@ pub fn style_label(style: ClockStyle) -> &'static str {
         ClockStyle::FlipClockNoWeather => "FlipClockNoWeather",
         ClockStyle::Sense4FlipClock => "Sense4FlipClock",
         ClockStyle::Sense4WideFlipClock => "Sense4WideFlipClock",
+        ClockStyle::GlassFlipClock => "GlassFlipClock",
+        ClockStyle::GlassWideFlipClock => "GlassWideFlipClock",
+        ClockStyle::HyperGlassFlipClock => "HyperGlassFlipClock",
+        ClockStyle::HyperGlassWideFlipClock => "HyperGlassWideFlipClock",
     }
 }
 
-pub const ALL_STYLES: [ClockStyle; 9] = [
+pub const ALL_STYLES: [ClockStyle; 13] = [
     ClockStyle::Sense4FlipClock,
     ClockStyle::Sense4WideFlipClock,
+    ClockStyle::GlassFlipClock,
+    ClockStyle::GlassWideFlipClock,
+    ClockStyle::HyperGlassFlipClock,
+    ClockStyle::HyperGlassWideFlipClock,
     ClockStyle::FlipClock,
     ClockStyle::FlipClockNoWeather,
     ClockStyle::ModernFlipClock,
@@ -129,7 +137,73 @@ pub fn style_has_weather(style: ClockStyle) -> bool {
             | ClockStyle::WideFlipClock
             | ClockStyle::Sense4FlipClock
             | ClockStyle::Sense4WideFlipClock
+            | ClockStyle::GlassFlipClock
+            | ClockStyle::GlassWideFlipClock
+            | ClockStyle::HyperGlassFlipClock
+            | ClockStyle::HyperGlassWideFlipClock
     )
+}
+
+/// HyperGlass 效果不透明度（百分比 0..=100，預設 100 = 現況
+/// 全強度）。設定欄位/UI 由協調者整合：設定變更時呼叫
+/// [`set_hyperglass_effect_opacity_percent`] 寫入，平台層
+/// （Windows rf-glass GlassEffects.opacity、macOS 對應實作）
+/// 在 sync 時讀取套用。與視窗整體 opacity（layered alpha）
+/// 相乘，兩者獨立。
+#[allow(dead_code)] // macOS 端接線前僅 Windows 使用
+static HYPERGLASS_EFFECT_OPACITY_PERCENT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(100);
+
+#[allow(dead_code)] // 設定整合前尚無呼叫端
+pub fn set_hyperglass_effect_opacity_percent(percent: u32) {
+    HYPERGLASS_EFFECT_OPACITY_PERCENT.store(percent.min(100), std::sync::atomic::Ordering::Relaxed);
+}
+
+#[allow(dead_code)] // macOS 端接線前僅 Windows 使用
+pub fn hyperglass_effect_opacity_percent() -> u32 {
+    // 驗證用環境變數覆寫（無設定 UI 時在 VM 測滑桿效果）。
+    if let Ok(percent) = std::env::var("HTCHOME_HYPER_OPACITY_PERCENT")
+        .unwrap_or_default()
+        .parse::<u32>()
+    {
+        return percent.min(100);
+    }
+    HYPERGLASS_EFFECT_OPACITY_PERCENT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// HyperGlass 真玻璃底版是否可用（macOS 26+ NSGlassEffectView
+/// 類別存在；Windows 為 rf-glass attach 成功且引擎
+/// Starting/Running）。不可用時回傳 false 走自繪 Glass
+/// fallback。底版自繪與原生玻璃二擇一，避免雙層。
+pub fn hyper_glass_active() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::hyper_glass_available()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::hyper_glass_active()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+/// 同步 HyperGlass 原生玻璃底版矩形（GPUI 座標：左上原點、
+/// 單位 point，(x, y, w, h, corner_radius)；第一個為主面板、
+/// 第二個為預報列）；空陣列移除。render 每幀呼叫且在底版
+/// element 建立之前，實作端以快取避免重複原生操作，attach
+/// 當幀即決定 [`hyper_glass_active`]，不出現雙層。
+pub fn sync_hyper_glass(window: &Window, rects: &[(f32, f32, f32, f32, f32)]) {
+    #[cfg(target_os = "macos")]
+    macos::sync_hyper_glass(window, rects);
+    #[cfg(target_os = "windows")]
+    windows::sync_hyper_glass(window, rects);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (window, rects);
+    }
 }
 
 /// 原版各主視窗尺寸（未縮放）。FlipClock 展開預報時高度 200→292（原版 280，加高修正預報溫度列裁切）、
@@ -892,6 +966,139 @@ mod macos {
                 }
             }
             _ => None,
+        }
+    }
+
+    /// HyperGlass（macOS 26+ NSGlassEffectView）橋接：把形狀化
+    /// 玻璃子 view 插在 GPUI view 之下（同 superview、below），
+    /// GPUI 透明底版讓真折射透出。類別不存在（macOS <26）
+    /// 時 hyper_glass_available=false，樣式 fallback 自繪。
+    pub fn hyper_glass_available() -> bool {
+        objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some()
+    }
+
+    type RectKey = (i32, i32, i32, i32, i32);
+
+    thread_local! {
+        static HYPER_GLASS_VIEWS: std::cell::RefCell<Vec<usize>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+        static HYPER_GLASS_LAST: std::cell::RefCell<Vec<RectKey>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub fn sync_hyper_glass(window: &Window, rects: &[(f32, f32, f32, f32, f32)]) {
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+        // 快取：矩形未變（量化 0.01pt）不重複 AppKit 操作，
+        // render 每幀呼叫成本近零。
+        let key: Vec<RectKey> = rects
+            .iter()
+            .map(|r| {
+                (
+                    (r.0 * 100.0) as i32,
+                    (r.1 * 100.0) as i32,
+                    (r.2 * 100.0) as i32,
+                    (r.3 * 100.0) as i32,
+                    (r.4 * 100.0) as i32,
+                )
+            })
+            .collect();
+        let unchanged = HYPER_GLASS_LAST.with(|last| *last.borrow() == key);
+        if unchanged {
+            return;
+        }
+        HYPER_GLASS_LAST.with(|last| *last.borrow_mut() = key);
+
+        let handle = <Window as HasWindowHandle>::window_handle(window);
+        let Ok(handle) = handle else { return };
+        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+            return;
+        };
+        let gpui_view = appkit.ns_view.as_ptr().cast::<AnyObject>();
+        // SAFETY: gpui_view 為 GPUI 有效 NSView，主執行緒呼叫；
+        // 所有 selector 皆 AppKit 公開 API，參數型別對齊簽章
+        // （NSRect 以 objc2_foundation 型別傳遞）。
+        unsafe {
+            // 移除舊 glass views。
+            HYPER_GLASS_VIEWS.with(|views| {
+                for ptr in views.borrow_mut().drain(..) {
+                    let view = ptr as *mut AnyObject;
+                    let _: () = msg_send![view, removeFromSuperview];
+                    let _: () = msg_send![view, release];
+                }
+            });
+            if rects.is_empty() || !hyper_glass_available() {
+                return;
+            }
+            let superview: *mut AnyObject = msg_send![gpui_view, superview];
+            if superview.is_null() {
+                return;
+            }
+            let flipped: bool = msg_send![superview, isFlipped];
+            let gpui_frame: objc2_foundation::NSRect = msg_send![gpui_view, frame];
+            let cls =
+                objc2::runtime::AnyClass::get(c"NSGlassEffectView").expect("checked available");
+            for &(x, y, w, h, radius) in rects {
+                let view: *mut AnyObject = msg_send![cls, alloc];
+                let view: *mut AnyObject = msg_send![view, init];
+                if view.is_null() {
+                    continue;
+                }
+                // 座標換算：GPUI 左上原點 -> superview 座標。
+                let origin_x = gpui_frame.origin.x + x as f64;
+                let origin_y = if flipped {
+                    gpui_frame.origin.y + y as f64
+                } else {
+                    gpui_frame.origin.y + gpui_frame.size.height - y as f64 - h as f64
+                };
+                let frame = objc2_foundation::NSRect::new(
+                    objc2_foundation::NSPoint::new(origin_x, origin_y),
+                    objc2_foundation::NSSize::new(w as f64, h as f64),
+                );
+                let _: () = msg_send![view, setFrame: frame];
+                let _: () = msg_send![view, setCornerRadius: radius as f64];
+                // NSGlassEffectViewStyleRegular = 0（預設即 regular，
+                // 明確設定避免未來預設變更；selector 不存在時跳過）。
+                if msg_send![view, respondsToSelector: sel!(setStyle:)] {
+                    let _: () = msg_send![view, setStyle: 0isize];
+                }
+                // 插在 GPUI view 之下：不吃事件（GPUI view 覆蓋
+                // 全視窗在其上），折射透出透明底版。
+                // NSWindowBelow = -1。
+                let _: () = msg_send![
+                    superview,
+                    addSubview: view,
+                    positioned: -1isize,
+                    relativeTo: gpui_view
+                ];
+                HYPER_GLASS_VIEWS.with(|views| views.borrow_mut().push(view as usize));
+            }
+            if std::env::var_os("HTCHOME_HYPER_DEBUG").is_some() {
+                eprintln!(
+                    "[hyper] flipped={flipped} gpui_frame={:?} rects={rects:?}",
+                    gpui_frame
+                );
+                // 傾印 superview 子 view 層級（類別+frame），
+                // 驗證 glass view 在 GPUI view 之下且位置正確
+                // （SSH 無螢幕截圖權限時的結構證據）。
+                let subviews: *mut AnyObject = msg_send![superview, subviews];
+                let count: usize = msg_send![subviews, count];
+                for i in 0..count {
+                    let sub: *mut AnyObject = msg_send![subviews, objectAtIndex: i];
+                    let cls_name: *mut AnyObject = msg_send![sub, className];
+                    let utf8: *const std::ffi::c_char = msg_send![cls_name, UTF8String];
+                    let name = if utf8.is_null() {
+                        "?".to_string()
+                    } else {
+                        std::ffi::CStr::from_ptr(utf8)
+                            .to_string_lossy()
+                            .into_owned()
+                    };
+                    let frame: objc2_foundation::NSRect = msg_send![sub, frame];
+                    eprintln!("[hyper] subview[{i}] {name} frame={frame:?}");
+                }
+            }
         }
     }
 

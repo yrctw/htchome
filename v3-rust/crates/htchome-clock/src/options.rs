@@ -255,6 +255,20 @@ fn style_preview_bytes(style: ClockStyle) -> &'static [u8] {
         ClockStyle::Sense4WideFlipClock => {
             include_bytes!("../../../assets/previews/sense4wideflipclock_preview.png")
         }
+        // 新增 Liquid Glass 樣式無原版預覽圖：同 Sense4Wide，
+        // 以英文介面實際畫面擷取製作（白底合成）。
+        ClockStyle::GlassFlipClock => {
+            include_bytes!("../../../assets/previews/glassflipclock_preview.png")
+        }
+        ClockStyle::GlassWideFlipClock => {
+            include_bytes!("../../../assets/previews/glasswideflipclock_preview.png")
+        }
+        ClockStyle::HyperGlassFlipClock => {
+            include_bytes!("../../../assets/previews/hyperglassflipclock_preview.png")
+        }
+        ClockStyle::HyperGlassWideFlipClock => {
+            include_bytes!("../../../assets/previews/hyperglasswideflipclock_preview.png")
+        }
     }
 }
 
@@ -644,6 +658,10 @@ impl OptionsView {
                 | ClockStyle::WideFlipClock
                 | ClockStyle::Sense4FlipClock
                 | ClockStyle::Sense4WideFlipClock
+                | ClockStyle::GlassFlipClock
+                | ClockStyle::GlassWideFlipClock
+                | ClockStyle::HyperGlassFlipClock
+                | ClockStyle::HyperGlassWideFlipClock
         ) && self
             .draft
             .location_code
@@ -1492,25 +1510,9 @@ impl OptionsView {
                 this.mark_dirty(cx);
             }),
         ));
-        // Aero 標籤依平台：Windows 不提 macOS，macOS 註明無對應效果。
-        #[cfg(target_os = "windows")]
-        let aero_label = tr(&lang, "Use Aero Glass effect", "使用 Aero Glass 效果");
-        #[cfg(not(target_os = "windows"))]
-        let aero_label = tr(
-            &lang,
-            "Use Aero Glass effect (Windows only)",
-            "使用 Aero Glass 效果（僅限 Windows，macOS 無對應效果）",
-        );
-        col = col.child(self.checkbox(
-            "use-aero",
-            aero_label,
-            draft.use_aero,
-            true,
-            cx.listener(|this, _event, _window, cx| {
-                this.draft.use_aero = !this.draft.use_aero;
-                this.mark_dirty(cx);
-            }),
-        ));
+        // Aero Glass 開關已移除（使用者 2026-12-19）：玻璃效果
+        // 只由樣式決定（Glass=自繪、HyperGlass=真玻璃），
+        // 不再有額外開關；use_aero 欄位保留忽略、舊檔相容。
         col = col.child(self.slider_row(
             cx,
             "size-slider",
@@ -1544,6 +1546,39 @@ impl OptionsView {
             &lang,
             "Widget becomes fully opaque while the pointer is over it.",
             "指標移到 Widget 上時會暫時完全不透明。",
+        )));
+        // HyperGlass 效果濃度（使用者 2026-12-19）：底版
+        // 深藍灰 tint 濃度，調高提高白字可視度；0% 為
+        // 原效果。僅 HyperGlass/HyperGlassWide 底版，
+        // 不影響整體視窗透明度與其他樣式；套用即時反映
+        // （SharedState 設定同步至主視窗重繪）。
+        col = col.child(self.slider_row(
+            cx,
+            "hyper-glass-opacity-slider",
+            tr(&lang, "HyperGlass effect opacity:", "HyperGlass 效果濃度："),
+            format!(
+                "{}%",
+                (htchome_core::settings::clamp_hyper_glass_opacity(
+                    draft.hyper_glass_opacity
+                ) * 100.0)
+                    .round() as i64
+            ),
+            tr(&lang, "Clear", "較透"),
+            tr(&lang, "Denser", "較濃"),
+            htchome_core::settings::clamp_hyper_glass_opacity(draft.hyper_glass_opacity) * 100.0,
+            0.0,
+            100.0,
+            5.0,
+            true,
+            |settings, value| {
+                settings.hyper_glass_opacity =
+                    htchome_core::settings::clamp_hyper_glass_opacity(value / 100.0)
+            },
+        ));
+        col = col.child(self.note(tr(
+            &lang,
+            "Applies to the HyperGlass / HyperGlassWide backplate only; raise it if the white text is hard to read over bright backgrounds.",
+            "僅套用 HyperGlass / HyperGlassWide 底版；亮色背景下白字不易辨識時可調高。",
         )));
 
         // ---- 時鐘名稱（Analog / Dual）----

@@ -62,6 +62,21 @@ pub fn clamp_scale(scale: f64) -> f64 {
     scale.clamp(SCALE_MIN, SCALE_MAX)
 }
 
+/// HyperGlass 效果濃度範圍：0.0（無 tint、原效果）..=
+/// 1.0（最濃，深藍灰 tint alpha 0.75）。設定滑桿以
+/// 百分比 0%..=100% 呈現，預設 0% 維持既有效果，
+/// 使用者可調高底版濃度提高白字可視度。
+pub const HYPER_GLASS_OPACITY_MIN: f64 = 0.0;
+pub const HYPER_GLASS_OPACITY_MAX: f64 = 1.0;
+
+pub fn clamp_hyper_glass_opacity(value: f64) -> f64 {
+    if value.is_nan() {
+        HYPER_GLASS_OPACITY_MIN
+    } else {
+        value.clamp(HYPER_GLASS_OPACITY_MIN, HYPER_GLASS_OPACITY_MAX)
+    }
+}
+
 /// 位置顯示名稱：使用者在設定→天氣填了「覆寫位置名稱」時以其取代
 /// 從位置欄位選取的地區名稱（僅顯示，天氣資料仍以選取位置抓取）；
 /// 留空或只有空白時顯示選取地區名稱。覆寫名稱前後空白會去除。
@@ -140,6 +155,24 @@ pub enum ClockStyle {
     /// 新增樣式（原版無）：Sense4FlipClock 的寬版，版面關係如
     /// FlipClock -> WideFlipClock。序列化為名稱，舊設定檔相容。
     Sense4WideFlipClock,
+    /// 新增樣式（原版無）：Sense4FlipClock 版面不變，底版與
+    /// 翻頁葉片套用 Liquid Glass 材質（GPUI 無 backdrop blur，
+    /// 以半透明漸層/邊緣高光/光澤帶近似，見 PARITY.md）。
+    /// 尾端追加，序列化為名稱，舊設定檔相容。
+    /// 2026-12-19 更名（原 LiquidGlassFlipClock），alias 讀舊檔。
+    #[serde(alias = "LiquidGlassFlipClock")]
+    GlassFlipClock,
+    /// 新增樣式（原版無）：Sense4WideFlipClock 版面不變，
+    /// 底版與翻頁葉片套用 Liquid Glass 材質。
+    /// 2026-12-19 更名（原 LiquidGlassWideFlipClock），alias 讀舊檔。
+    #[serde(alias = "LiquidGlassWideFlipClock")]
+    GlassWideFlipClock,
+    /// 新增樣式（2026-12-19）：GlassFlipClock 版面，底版改
+    /// 平台真玻璃（macOS 26+ NSGlassEffectView；Windows
+    /// HyperGlass 待接線），不可用時 fallback 自繪 Glass。
+    HyperGlassFlipClock,
+    /// 新增樣式（2026-12-19）：GlassWideFlipClock 的真玻璃版。
+    HyperGlassWideFlipClock,
 }
 
 /// Clock 設定（原版 `Widgets/Clock/Settings.cs`）。
@@ -186,6 +219,13 @@ pub struct ClockSettings {
     pub proxy_address: Option<String>,
     pub proxy_port: i32,
     pub proxy_username: Option<String>,
+    /// HyperGlass 效果濃度（設定滑桿 0%..=100%，存
+    /// 0.0..=1.0）：底版深藍灰 tint 濃度，調高提高
+    /// 白字可視度；預設 0.0 = 無 tint、維持原效果。
+    /// 僅 HyperGlass/HyperGlassWide 底版使用，不影響
+    /// 整體視窗 opacity 與其他樣式。非原版欄位；舊
+    /// 設定檔缺此欄位時以 0.0 補齊（serde default）。
+    pub hyper_glass_opacity: f64,
 }
 
 impl Default for ClockSettings {
@@ -227,6 +267,7 @@ impl Default for ClockSettings {
             proxy_address: None,
             proxy_port: 0,
             proxy_username: None,
+            hyper_glass_opacity: 0.0,
         }
     }
 }
@@ -452,11 +493,49 @@ mod tests {
     }
 
     #[test]
+    fn hyper_glass_opacity_old_settings_compat() {
+        // 舊設定檔無 hyper_glass_opacity：預設 0.0
+        // （無 tint、維持原 HyperGlass 效果）。
+        let old: ClockSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.hyper_glass_opacity, 0.0);
+        assert_eq!(ClockSettings::default().hyper_glass_opacity, 0.0);
+        // 新欄位可存讀，範圍夾在 0.0..=1.0。
+        let s = ClockSettings {
+            hyper_glass_opacity: 0.6,
+            ..ClockSettings::default()
+        };
+        let back: ClockSettings =
+            serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.hyper_glass_opacity, 0.6);
+        assert_eq!(clamp_hyper_glass_opacity(-0.5), 0.0);
+        assert_eq!(clamp_hyper_glass_opacity(1.5), 1.0);
+        assert_eq!(clamp_hyper_glass_opacity(f64::NAN), 0.0);
+    }
+
+    #[test]
     fn photos_defaults_match_original() {
         let s = PhotosSettings::default();
         assert_eq!(s.common.scale, 0.6);
         assert_eq!(s.max_size, 500.0);
         assert!(s.switch_random);
         assert_eq!(s.switch_interval, 5.0);
+    }
+
+    #[test]
+    fn glass_style_renamed_alias_reads_old_names() {
+        // 2026-12-19 更名 LiquidGlass* -> Glass*：舊設定檔
+        // 序列化名稱以 serde alias 對應，新存檔寫 Glass*。
+        let old: ClockStyle = serde_json::from_str(r#""LiquidGlassFlipClock""#).unwrap();
+        assert_eq!(old, ClockStyle::GlassFlipClock);
+        let old_wide: ClockStyle = serde_json::from_str(r#""LiquidGlassWideFlipClock""#).unwrap();
+        assert_eq!(old_wide, ClockStyle::GlassWideFlipClock);
+        assert_eq!(
+            serde_json::to_string(&ClockStyle::GlassFlipClock).unwrap(),
+            r#""GlassFlipClock""#
+        );
+        assert_eq!(
+            serde_json::to_string(&ClockStyle::GlassWideFlipClock).unwrap(),
+            r#""GlassWideFlipClock""#
+        );
     }
 }

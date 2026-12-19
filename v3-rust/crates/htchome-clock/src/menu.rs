@@ -135,6 +135,10 @@ actions!(
         CloseWidget,
         StyleSense4FlipClock,
         StyleSense4WideFlipClock,
+        StyleGlassFlipClock,
+        StyleGlassWideFlipClock,
+        StyleHyperGlassFlipClock,
+        StyleHyperGlassWideFlipClock,
         StyleFlipClock,
         StyleFlipClockNoWeather,
         StyleModernFlipClock,
@@ -160,6 +164,8 @@ pub fn switch_style(style: ClockStyle, shared: &Entity<SharedState>, cx: &mut Ap
                 | ClockStyle::WideFlipClock
                 | ClockStyle::Sense4FlipClock
                 | ClockStyle::Sense4WideFlipClock
+                | ClockStyle::GlassFlipClock
+                | ClockStyle::GlassWideFlipClock
         ) && state
             .settings
             .location_code
@@ -243,6 +249,13 @@ pub fn register_app_menu_actions(shared: &Entity<SharedState>, cx: &mut App) {
     }
     style_action!(StyleSense4FlipClock, ClockStyle::Sense4FlipClock);
     style_action!(StyleSense4WideFlipClock, ClockStyle::Sense4WideFlipClock);
+    style_action!(StyleGlassFlipClock, ClockStyle::GlassFlipClock);
+    style_action!(StyleGlassWideFlipClock, ClockStyle::GlassWideFlipClock);
+    style_action!(StyleHyperGlassFlipClock, ClockStyle::HyperGlassFlipClock);
+    style_action!(
+        StyleHyperGlassWideFlipClock,
+        ClockStyle::HyperGlassWideFlipClock
+    );
     style_action!(StyleFlipClock, ClockStyle::FlipClock);
     style_action!(StyleFlipClockNoWeather, ClockStyle::FlipClockNoWeather);
     style_action!(StyleModernFlipClock, ClockStyle::ModernFlipClock);
@@ -297,6 +310,18 @@ pub fn refresh_app_menus(shared: &Entity<SharedState>, cx: &mut App) {
                 }
                 ClockStyle::Sense4WideFlipClock => {
                     MenuItem::action(style_label(*style), StyleSense4WideFlipClock)
+                }
+                ClockStyle::GlassFlipClock => {
+                    MenuItem::action(style_label(*style), StyleGlassFlipClock)
+                }
+                ClockStyle::GlassWideFlipClock => {
+                    MenuItem::action(style_label(*style), StyleGlassWideFlipClock)
+                }
+                ClockStyle::HyperGlassFlipClock => {
+                    MenuItem::action(style_label(*style), StyleHyperGlassFlipClock)
+                }
+                ClockStyle::HyperGlassWideFlipClock => {
+                    MenuItem::action(style_label(*style), StyleHyperGlassWideFlipClock)
                 }
                 ClockStyle::FlipClock => MenuItem::action(style_label(*style), StyleFlipClock),
                 ClockStyle::FlipClockNoWeather => {

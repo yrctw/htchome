@@ -370,3 +370,183 @@ Extensions/Weather/{MSN,OpenMeteo,Wttr} / WeatherFX；436 檔、129 個 .cs、59
   （ICON_SMALL/ICON_BIG，原版 clock_icon.ico 經
   CreateIconFromResourceEx），工作列按鈕/Alt-Tab/標題列顯示
   原版圖示。macOS build/test 不受影響。
+
+### 2026-12-19 Glass 兩樣式（原 LiquidGlass*，同日更名 Glass*；舊設定檔以 serde alias 相容） + 動畫縮小 + 分隔線/附加資訊修正
+
+- 新增非原版樣式 GlassFlipClock（以 Sense4FlipClock 為
+  基礎）與 GlassWideFlipClock（以 Sense4WideFlipClock 為
+  基礎；使用者原寫 GlassWildFlipClock，Wild 視為 Wide
+  誤植）。版面配置完全不變：共用同一 render 路徑，僅以
+  `CardMaterial::Glass` 參數切換材質；幾何一致性測試
+  斷言兩新樣式視窗尺寸與對應基礎樣式逐項相同。style enum
+  尾端追加，舊設定相容；設定頁列表/英文預覽圖、右鍵選單、
+  macOS 選單列、Windows 系統匣子選單、天氣/預報/覆寫位置
+  名稱/自訂字型/天氣動畫/翻頁音效/Widget Size/Pin/置頂/
+  透明度皆完整接線。
+- Liquid Glass 材質（GPUI 近似，誠實限制）：GPUI 0.3.0 無
+  per-element backdrop-filter（backdrop blur/折射）；整窗
+  `WindowBackgroundAppearance::Blurred`（macOS
+  NSVisualEffectView behindWindow、Windows Acrylic/Mica）
+  會填滿含透明邊距的整個視窗矩形，與圓角卡片/透明邊距
+  衝突，故時鐘視窗不採用（設定視窗已用 Blurred）。材質以
+  煙燻深色半透明漸層近似；同日使用者提供 HTC Sense 經典
+  玻璃時鐘參考圖（272x453，量測：葉片上半近白 251-255、
+  近鉸鏈約 237、鉸鏈亮線 255、下半 248 漸至底部
+  197-206、數字近黑 17-28；底版近乎透明、背景透出、僅
+  細亮邊）後改淺色透明玻璃：底版淡白漸層
+  #ffffff@29→#ffffff@14 + 底部極淡深藍 tint
+  #14283c@47（白字對比輔助，GPUI 無文字陰影）+ 柔和
+  邊緣（邊框 #dcebf8@59、頂部高光 #eaf2fa@66，依使用者
+  回饋降低亮度/對比、避免生硬亮白描邊）；葉片乳白半
+  透明毛玻璃垂直漸層 #ffffff@f2→#d8dde2@e6 + 下半灰化
+  + 上半光澤 + 柔和投影，邊框 #eef4fa@80、頂高光
+  #ffffff@99，數字恢復原版深色字形（移除反色）。翻動
+  strip 同材質漸層 + 角度 specular，24 strip 1.5px
+  overlap 與鉸鏈線不變、無 seam tearing 回歸。深/淺/彩色
+  背景合成截圖 ~/workspace/htchome-shots/glass-*-light*.png（更名前截圖檔名）。
+  真正 Apple Liquid Glass 的即時 backdrop 取樣/折射在
+  GPUI 內不可得；framework 評估見 Muse VM
+  ~/workspace/htchome-liquid-glass-framework/ 報告。
+- 天氣動畫縮小為先前的 80%（所有樣式）：FX_CENTER_SCALE
+  1.125→0.9、元素總倍率 1.40625→1.125、雨刷臂約
+  1.27×→1.02× 卡片高，樞紐仍在視窗中心，雲羽化/密度/
+  單次播放不變；Demo 截圖驗證雲層不被異常裁切。
+- 預報列分隔線對齊：原 flex_1 欄位 + 流內分隔線使欄寬被
+  分隔線侵蝕、視覺間距不均。改等寬絕對定位欄位，分隔線
+  絕對置於欄界中央（FlipClock/Sense4 四欄、Modern/Wide/
+  Sense4Wide 五欄，Liquid Glass 兩樣式繼承）；幾何測試
+  斷言分隔線等距且置中。
+- 天氣附加資訊（風速/濕度）遮擋最低溫修正，逐樣式盤點：
+  Sense4/Glass 原與高低溫同帶重疊，改移至資訊列
+  上方空位（大氣溫上方），有附加資訊時氣溫 38→28、
+  高低溫 15→13 讓出空間，無附加資訊時版面不變；
+  FlipClock 原接右欄下方溢出到預報列，改左欄狀況下方；
+  Modern 原溢出面板不可見，改左欄狀況下方；
+  Wide 改氣溫下方水平列（原垂直欄與地點/圖示重疊）；
+  Sense4Wide/GlassWide 原風速圖示被容器裁切，改
+  容器加高置中不裁切。共用風速圖示 40×34→28×24。
+  幾何測試斷言附加資訊與高低溫邊界不重疊；截圖
+  ~/workspace/htchome-shots/detail-*.png。
+- 測試：Mac clock 42 + core 21 + ui 3（新增幾何一致性、
+  分隔線、附加資訊三測試），clippy -D warnings、fmt 通過。
+- Sense4 系列底版 border 與陰影（2026-12-19 使用者要求）：
+  Sense4FlipClock 資訊列/預報列與 Sense4WideFlipClock 主面板/
+  預報列加 1px 淡藍灰半透明邊線 #c8d6e259（約 35%）+
+  頂緣微亮 #ffffff40、底緣微暗 #00000059，有存在感但不
+  搶眼；border 內縮繪製、幾何不變，Glass 邊緣參數
+  不動。Sense4/Sense4Wide/Glass/GlassWide 四
+  樣式底版加輕微投影（GPUI box-shadow，offset y1、blur 2、
+  #00000059，擴散約 2 設計單位隨 Widget Size 縮放，接近
+  視窗邊緣完整淡出不被裁切）。Glass 葉片四角灰角
+  根因為偏移假投影層在圓角外露出，改 GPUI box-shadow
+  （offset y1、blur 2.5、#0a1a2a40）依圓角形狀模糊；
+  翻動 strip 明暗/鏡面覆蓋層左右各內縮 1 單位，不蓋圓角。
+  Sense4/Sense4Wide 設定預覽圖英文重拍。截圖
+  ~/workspace/htchome-shots/sense4-border-*.png（含深/淺
+  背景合成、葉片四角與視窗邊緣放大 crop）。
+
+- 2026-12-19 葉片邊緣淡灰角微調：葉片 box-shadow alpha 0x40->0x14、blur 2.5->1.5、offset y 1->0.5，邊框色 #eef4fa80->#f4f8fc66；截圖量測葉片上緣殘影 alpha 降為 0，四角 crop 前後對照 glass-corner-*.png。
+- 2026-12-19 四角清除乾淨 + 陰影加深（使用者要求）：Glass
+  葉片陰影改僅底部落影——box-shadow offset y1.6、blur 1.3、
+  spread -1.3（負 spread 抵銷左右擴散，上角/左右外 alpha
+  量測恆為 0）、#0a1a2a2e，底部露出約 4 設計單位落影向
+  圓角淡出；翻動自由邊 strip 以葉片圓角裁切，明暗/鏡面
+  方角覆蓋層不再露出灰角。經典 Sense4 葉片為原版
+  flip_bg 圖、自帶明暗，不加陰影以免破壞原版外觀。
+  底版 panel_shadow 顏色加深 #00000059->#00000080，擴散
+  維持約 2 設計單位。截圖 glass-corner-clean-*.png
+  （深/淺/彩色背景四角放大與全圖）。
+- 2026-12-19 HyperGlass 系列 + Glass 調整（使用者指示）：
+  新增 HyperGlassFlipClock/HyperGlassWideFlipClock（共 13 種），
+  版面同 Glass，底版（含預報列）改平台真玻璃：macOS 26+
+  NSGlassEffectView 子 view 插在 GPUI view 之下（形狀化
+  cornerRadius 對齊底版、render 同步矩形、切換樣式移除），
+  葉片與 Sense4/Glass 一致為原版 flip_bg（葉片真玻璃試做
+  已依使用者指示撤回）；macOS <26 fallback 自繪 Glass 底版。
+  Windows HyperGlass（rf-glass 擷取+shader）同日稍後已
+  接線，見下節「本輪整合收尾」。Glass 系列葉片改回 Sense4 原版葉片、底版自繪
+  淺玻璃、陰影只套底版外圈（移除底版中間 tint 陰影層）。
+  Sense4Wide/GlassWide/HyperGlassWide 底版圓角加大至 17
+  （與葉片可見圓角 17.3 一致），主底版與預報 Gap 4->12
+  （展開高 301->309）。Wide 預報分隔線垂直置中修正
+  （top 26->11，線中心=面板中心）。Aero Glass 設定開關
+  移除（與原版差異：玻璃只由樣式決定，use_aero 欄位
+  保留忽略、舊設定檔相容）。預覽圖英文重拍。
+
+### 2026-12-19 本輪整合收尾（Windows HyperGlass / Wide 面板 / 溫度與預報審計）
+
+- Windows HyperGlass 已接線：引用 rustyfiles 的 `rf-glass`
+  crate（MIT，pin rev `ef1bb6a6e28c8a36db47745cf823df3bd2cbafc5`，
+  授權標示見根目錄 `NOTICE.md`，僅 Windows target 依賴）。
+  架構：GPUI Windows 視窗已有 DirectComposition target、
+  直接 attach 會得 DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED，
+  故另建與主視窗 client 區同位置/同尺寸、緊貼其下、透明
+  click-through 的 overlay 視窗 attach rf-glass（螢幕擷取 +
+  shader 形狀化玻璃，折射/霜化桌面背景）；主面板為 shape、
+  預報列為 lens slot 0，座標以 device px 換算，overlay 跟隨
+  主視窗移動/層級/顯示/置頂並維持 z-order 緊貼其下（設定
+  視窗等浮起時重新 assert）。狀態機：attach 當幀即決定自繪
+  與否不雙層；引擎非同步 Failed/Off 時 watcher 請求重繪，
+  下一幀 detach 並 fallback 自繪 Glass、5 秒退避重試，曾
+  失敗後的重試在 Running 前維持自繪避免閃爍；overlay 建立
+  或 attach 失敗同樣 fallback。主視窗內容以
+  `exclude_from_capture` 排除擷取避免玻璃折射到自己：
+  Session 擷取模式下截圖仍可見時鐘；Affinity 模式（舊
+  Windows）視窗會自截圖消失，為 rf-glass 擷取方式的已知
+  副作用，非 bug。
+- HyperGlass 濃度滑桿：設定欄位 `hyper_glass_opacity`
+  0..1、預設 0（舊設定檔 serde default 補 0），Options
+  「HyperGlass 效果濃度」0%..100%（步進 5%）。實作為 GPUI
+  深藍灰 tint 疊層（alpha 0..0.75，疊在原生真玻璃之上、
+  文字之下；fallback 自繪 Glass 同樣疊加），macOS/Windows
+  兩平台一致。整合決策：Windows platform 另有
+  `set_hyperglass_effect_opacity_percent` 全域值（rf-glass
+  `GlassEffects.opacity`，預設 100）——滑桿不映射到該值，
+  避免 tint 與玻璃整體變淡雙重作用；該值維持預設 100，
+  僅作視窗 layered alpha（opacity 設定/hover）同步到玻璃
+  的通道（`GlassEffects.opacity = alpha × percent/100`）。
+- 黑框/葉片倒影修正（本輪確認）：Glass 葉片陰影僅底部
+  落影（box-shadow offset y1.6、blur 1.3、spread -1.3
+  負 spread 抵銷左右擴散），上角/左右外 alpha 量測恆為 0，
+  四角灰/黑角清除乾淨；翻動自由邊 strip 以葉片圓角裁切，
+  明暗/鏡面（specular）覆蓋層方角不再露出；底版陰影只套
+  外圈（panel_shadow），不套中間 tint 層。經典 Sense4 葉片
+  為原版 flip_bg 自帶明暗，不加陰影。
+- Wide 面板（Sense4Wide/GlassWide/HyperGlassWide 共用）：
+  天氣圖示 160→192（+20%）並左移，中心 (681,100)、圖示盒
+  585..777 x 4..196，可見右緣超出面板右緣 732 如參考圖，
+  視窗右留空 40 不裁切，日期列不被圖示遮擋；高低溫改與
+  大溫度同行（字級 17、間距 7、mt 25 底部對齊，參考圖
+  23℃ 25℃/15℃），原右側偏下位置移除，墨跡右緣約 574
+  不與圖示可見左緣 585 重疊。
+- 溫度單位：僅 Wide 三樣式（Sense4Wide/GlassWide/
+  HyperGlassWide）大溫度與高低溫使用標準 Unicode ℃
+  （U+2103）/℉（U+2109），以數字半字級上標、頂部對齊
+  渲染（大溫度 46/單位 23、高低溫 17/8.5）；其他樣式維持
+  °（Sense4 系列 °+上標 C/F、Modern/WideFlipClock/
+  FlipClock 與各預報列 °），不一併變更，避免 Modern
+  右對齊溫度欄左移深入圖示下方。Droid 缺 ℃/℉ 字形，
+  由 info font fallback 鏈補字；自訂字型 Georgia 隔離設定
+  （Sense4Wide、info font Georgia）截圖驗證 ℃ 正常顯示
+  非 tofu、Georgia 數字生效，截圖 Muse VM
+  `~/workspace/htchome-liquid-glass-shots/wide-panel-georgia-celsius.png`
+  （832x341）。
+- FlipClock/ModernFlipClock 溫度上移：固定行高取代 GPUI
+  預設約 1.4 倍行高累積。FlipClock 溫度盒底距底版底
+  10（前版墨跡底距底僅約 3 貼底）、附加列完整在底版內；
+  Modern 溫度盒底 194 <= 底板底 200、高低溫盒底 184。
+  Modern 預報加高：面板 216..292（高 76）、列 top212、
+  內容固定行高+原版負邊距共 75、內容底 287 距面板底 5，
+  玻璃圖 200..312，預報展開視窗高 320（收合維持 300）。
+- 全樣式預報審計（幾何測試
+  `forecast_content_within_panels_all_styles` +
+  FlipClock `flip_info_and_forecast_within_base`）：預報
+  內容底緣皆 <= 底版/面板底緣——FlipClock 內容 67 <= 列高
+  76；ModernFlipClock 287 <= 292（玻璃圖底 312 <= 展開
+  視窗 320）；WideFlipClock 248 <= 252；Sense4/Glass/
+  HyperGlass 354 <= 362；Sense4Wide/GlassWide/
+  HyperGlassWide 295 <= 301。Analog/Dual/FlipClockNoWeather
+  無預報列，不適用。分隔線等寬欄界絕對定位一併涵蓋。
+- 測試（2026-12-19 收尾）：`cargo test --workspace` clock
+  47 + core 23 + ui 3 = 73 通過；`cargo clippy --all-targets
+  -- -D warnings`、`cargo fmt --check` 通過。

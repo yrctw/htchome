@@ -145,6 +145,7 @@ foreach ($cfg in @(
     Copy-Item $src $stage
   }
   Copy-Item (Join-Path $root 'LICENSE') $stage
+  Copy-Item (Join-Path $root 'NOTICE.md') $stage
   $lines = @(
     "HTC Home v3 - Rust + GPUI 重寫（Windows $($cfg.Arch) 版）",
     '',
@@ -157,6 +158,7 @@ foreach ($cfg in @(
     '- htchome-news.exe    News widget（目前為骨架佔位）',
     '- htchome-photos.exe  Photos widget（目前為骨架佔位）',
     '- LICENSE             Apache License 2.0',
+    '- NOTICE.md           第三方授權註記（rf-glass / MIT）',
     '',
     '注意：',
     '- exe 未簽章，Windows SmartScreen 可能跳出警告，請選「其他資訊 -> 仍要執行」。',

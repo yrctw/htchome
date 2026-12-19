@@ -42,6 +42,10 @@ raw-window-handle = "0.6"
 # Windows 專屬視窗行為（系統匣/原生選單/置頂/Pin/透明度）：經
 # raw-window-handle 取得 HWND 後以 Win32 FFI 操作（platform::windows）。
 raw-window-handle = "0.6"
+# HyperGlass 真玻璃底版（Windows）：rustyfiles 的 rf-glass
+# （MIT，見根目錄 NOTICE.md），pin 至已驗證的 rev；git 依賴
+# 以 package 名選取 workspace 內的 rf-glass crate。
+rf-glass = { git = "https://github.com/gelenmedya/rustyfiles", rev = "ef1bb6a6e28c8a36db47745cf823df3bd2cbafc5" }
 
 [build-dependencies]
 # Windows exe icon 資源嵌入（build.rs 僅 windows target 執行）。

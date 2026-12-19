@@ -39,6 +39,7 @@ make_dmg() {
     ditto "$src/$app" "$stage/$app"
   done
   cp "$ROOT/LICENSE" "$stage/LICENSE"
+  cp "$ROOT/NOTICE.md" "$stage/NOTICE.md"
   cat > "$stage/README.txt" <<EOF
 HTC Home v3 - Rust + GPUI 重寫（macOS ${arch} 版）
 
@@ -50,6 +51,7 @@ ${note}
 - HTC Home News.app    News widget（目前為骨架佔位）
 - HTC Home Photos.app  Photos widget（目前為骨架佔位）
 - LICENSE              Apache License 2.0
+- NOTICE.md            第三方授權註記（rf-glass / MIT）
 - Applications         拖放安裝捷徑（把 .app 拖到 Applications 即可）
 
 注意：
