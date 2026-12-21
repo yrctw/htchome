@@ -1045,7 +1045,7 @@ impl Render for TextTooltip {
         div()
             .bg(rgba(0x000000dd))
             .text_color(rgb(0xffffff))
-            .text_xs()
+            .text_size(px(13.5))
             .px_2()
             .py_1()
             .rounded(px(4.0))

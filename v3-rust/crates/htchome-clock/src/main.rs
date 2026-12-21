@@ -93,19 +93,20 @@ pub(crate) fn save_weather_cache(path: &Path, weather: &WeatherData) {
 #[cfg(test)]
 const FLIP_BASE_BOTTOM: f32 = 59.0;
 const FLIP_RIGHT_TOP: f32 = -8.0;
-const FLIP_DATE_LINE_H: f32 = 17.0;
-const FLIP_DATE_MB: f32 = 5.0;
-const FLIP_TEMP_MT: f32 = -6.0;
-const FLIP_TEMP_LINE_H: f32 = 41.0;
+const FLIP_DATE_LINE_H: f32 = 18.0;
+const FLIP_DATE_MB: f32 = 3.0;
+const FLIP_TEMP_MT: f32 = -8.0;
+const FLIP_TEMP_LINE_H: f32 = 44.0;
 const FLIP_HL_MT: f32 = 3.0;
-const FLIP_HL_LINE_H: f32 = 14.0;
-const FLIP_DETAIL_TOP: f32 = 41.0;
+const FLIP_HL_LINE_H: f32 = 16.0;
+const FLIP_DETAIL_TOP: f32 = 43.0;
 const FLIP_DETAIL_H: f32 = 16.0;
 /// 預報列高76；內容 = 星期行高14 + 圖示50/mt-4 +
 /// 高低溫行高15/mt-8 = 67，置中後上下各留4.5。
 const FLIP_FORECAST_H: f32 = 76.0;
 #[cfg(test)]
-const FLIP_FORECAST_CONTENT_H: f32 = 14.0 + (50.0 - 4.0) + (15.0 - 8.0);
+const FLIP_FORECAST_CONTENT_H: f32 =
+    14.0 * styles::INFO_TEXT_SCALE + (50.0 - 4.0) + (15.0 * styles::INFO_TEXT_SCALE - 8.0);
 
 struct FlipClockView {
     shared: Entity<SharedState>,
@@ -366,8 +367,8 @@ impl FlipClockView {
                 .cursor_pointer()
                 .child(
                     div()
-                        .text_size(px(11.0 * scale))
-                        .line_height(px(14.0 * scale))
+                        .text_size(px(11.0 * scale * styles::INFO_TEXT_SCALE))
+                        .line_height(px(14.0 * scale * styles::INFO_TEXT_SCALE))
                         .child(label),
                 );
             match day {
@@ -395,8 +396,8 @@ impl FlipClockView {
                         ))
                         .child(
                             div()
-                                .text_size(px(12.0 * scale))
-                                .line_height(px(15.0 * scale))
+                                .text_size(px(12.0 * scale * styles::INFO_TEXT_SCALE))
+                                .line_height(px(15.0 * scale * styles::INFO_TEXT_SCALE))
                                 .mt(px(-8.0 * scale))
                                 .child(format!(
                                     "{}°/{}°",
@@ -406,9 +407,11 @@ impl FlipClockView {
                 }
                 None => {
                     // 原版短預報 placeholder：無圖示、溫度 "-/-"。
-                    cell = cell
-                        .child(div().h(px(50.0 * scale)))
-                        .child(div().text_size(px(12.0 * scale)).child("-/-"));
+                    cell = cell.child(div().h(px(50.0 * scale))).child(
+                        div()
+                            .text_size(px(12.0 * scale * styles::INFO_TEXT_SCALE))
+                            .child("-/-"),
+                    );
                 }
             }
             row = row.child(cell);
@@ -622,13 +625,17 @@ impl Render for FlipClockView {
                             img(SharedString::from(format!(
                                 "weather/humidity_lvl{level}.png"
                             )))
-                            .w(px(16.0 * scale))
-                            .h(px(16.0 * scale))
+                            .w(px(19.0 * scale))
+                            .h(px(19.0 * scale))
                             .mr(px(3.0 * scale)),
                         )
                         .child(
                             div()
-                                .text_size(px(12.0 * scale))
+                                .text_size(px(12.0
+                                    * scale
+                                    * styles::INFO_TEXT_SCALE
+                                    * styles::DETAIL_TEXT_SCALE))
+                                .line_height(px(17.0 * scale))
                                 .child(format!("{humidity}%")),
                         )
                 } else {
@@ -643,11 +650,19 @@ impl Render for FlipClockView {
                         )))
                         .child(
                             img(SharedString::from(format!("weather/wind_lvl{level}.png")))
-                                .w(px(20.0 * scale))
-                                .h(px(17.0 * scale))
+                                .w(px(24.0 * scale))
+                                .h(px(20.0 * scale))
                                 .mr(px(3.0 * scale)),
                         )
-                        .child(div().text_size(px(12.0 * scale)).child(wind_label))
+                        .child(
+                            div()
+                                .text_size(px(12.0
+                                    * scale
+                                    * styles::INFO_TEXT_SCALE
+                                    * styles::DETAIL_TEXT_SCALE))
+                                .line_height(px(17.0 * scale))
+                                .child(wind_label),
+                        )
                 }
             });
 
@@ -664,7 +679,7 @@ impl Render for FlipClockView {
             .text_color(rgb(0xffffff))
             .child(
                 div()
-                    .text_size(px(14.0 * scale))
+                    .text_size(px(14.0 * scale * styles::INFO_TEXT_SCALE))
                     .line_height(px(FLIP_DATE_LINE_H * scale))
                     .mb(px(FLIP_DATE_MB * scale))
                     .child(date_label),
@@ -676,7 +691,7 @@ impl Render for FlipClockView {
                 .mt(px(FLIP_TEMP_MT * scale))
                 .child(
                     div()
-                        .text_size(px(34.0 * scale))
+                        .text_size(px(34.0 * scale * styles::INFO_TEXT_SCALE))
                         .line_height(px(FLIP_TEMP_LINE_H * scale))
                         .child(temp_label),
                 );
@@ -687,7 +702,7 @@ impl Render for FlipClockView {
                         .flex_col()
                         .ml(px(5.0 * scale))
                         .mt(px(FLIP_HL_MT * scale))
-                        .text_size(px(12.0 * scale))
+                        .text_size(px(12.0 * scale * styles::INFO_TEXT_SCALE))
                         .line_height(px(FLIP_HL_LINE_H * scale))
                         .child(div().child(format!("H: {high_label}")))
                         .child(div().child(format!("L: {low_label}"))),
@@ -708,7 +723,7 @@ impl Render for FlipClockView {
                     .left(px(7.0 * scale))
                     .right(px(7.0 * scale))
                     .top(px(0.0))
-                    .text_size(px(14.0 * scale))
+                    .text_size(px(14.0 * scale * styles::INFO_TEXT_SCALE))
                     .text_color(rgb(0xffffff))
                     .child("請在設定中設定您的位置"),
             );
@@ -722,11 +737,15 @@ impl Render for FlipClockView {
                         .flex()
                         .flex_col()
                         .text_color(rgb(0xffffff))
-                        .child(div().text_size(px(16.0 * scale)).child(location_label))
+                        .child(
+                            div()
+                                .text_size(px(16.0 * scale * styles::INFO_TEXT_SCALE))
+                                .child(location_label),
+                        )
                         .child(
                             div()
                                 .mt(px(3.0 * scale))
-                                .text_size(px(13.0 * scale))
+                                .text_size(px(13.0 * scale * styles::INFO_TEXT_SCALE))
                                 .max_w(px(100.0 * scale))
                                 .child(condition_label),
                         ),

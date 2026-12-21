@@ -566,3 +566,36 @@ Extensions/Weather/{MSN,OpenMeteo,Wttr} / WeatherFX；436 檔、129 個 .cs、59
 
 - 滑鼠互動範圍（2026-12-21 使用者要求）：僅時鐘底版+預報列+突出牌面/天氣圖示可互動，透明空白 click-through 到桌面圖示。Windows 以 subclass WM_NCHITTEST 回 HTTRANSPARENT；macOS 以 50ms 輪詢游標動態切換 NSWindow ignoresMouseEvents（按鍵按下中不穿透，避免拖曳中斷）。矩形表見 styles::style_hit_rects（圓角外小三角仍可互動）；天氣動畫 overlay 不佔互動。拖曳/右鍵/hover 僅在底版範圍觸發。
 - 預報列天氣圖示依序淡入（2026-12-21）：欄位 stagger 90ms、單圖示 350ms ease-out，首次顯示與圖示變更（sky_code）觸發，相同圖示刷新不重播。
+- Windows HyperGlass 預報列亮度統一（2026-12-21 使用者截圖：
+  預報列比主底版亮）：根因為主面板用 rf-glass shape（深色
+  tint），預報列用 lens（選取膠囊設計，亮度 x1.08 + 白色
+  tint alpha 0.10），深色背景下量測背景約 24、主面板約 20、
+  預報列約 32-37。修正：主面板與預報列各一張 overlay、
+  各一個 shape 且參數完全相同（dark/tint/frost/shadow/
+  效果不透明度同路徑），預報收合銷毀預報 overlay，雙引擎
+  任一失敗整體 fallback 自繪。macOS 兩塊 NSGlassEffectView
+  同為 Regular style、無參數差異，不需修正。
+- 資訊文字放大（2026-12-21 使用者要求時鐘所有文字再放大）：
+  `styles::INFO_TEXT_SCALE = 1.12`，日期/溫度/高低溫/地點/
+  狀況/風速濕度/預報列/類比與雙時鐘名稱/tooltip 字級與
+  行高統一 x1.12，涵蓋全部 13 種樣式；翻頁數字圖片與
+  設定視窗文字不變。容器同步微調：Sense4 資訊列列高重排、
+  Modern 右欄 top 131->126、Sense4Wide 地點/狀況 top 上移、
+  FlipClock 右欄行高/邊距收緊、預報內容高公式含倍率，
+  幾何測試斷言不溢出底版/面板。
+- Wide 系列預報列與額外資訊再放大（2026-12-21 使用者追加）：
+  `WIDE_FORECAST_SCALE = 1.18`（在 INFO_TEXT_SCALE 1.12
+  基礎上再 +18%），WideFlipClock/Sense4Wide/GlassWide/
+  HyperGlassWide 預報圖示 48->56、高低溫/星期字級同步，
+  分隔線高 40->48 保持面板置中，淡入動畫不變；面板加高
+  容納（Sense4Wide 家族 74->86、展開內容高 309->321，
+  hit rect 與 HyperGlass 玻璃矩形同步；WideFlipClock 玻璃
+  72->84、黑底 55->67，視窗高 275 不變）。非 Wide 預報列
+  維持現況。額外天氣資訊（風速/濕度）文字
+  `DETAIL_TEXT_SCALE = 1.18` 同幅度放大，涵蓋
+  FlipClock/Modern/Wide/Sense4/Glass/HyperGlass 與 Wide
+  家族，圖示同步略放大（濕度 16->19），行高固定 17
+  不與高低溫/日期重疊，幾何測試斷言欄寬與面板容納。
+  Sense4Wide 家族附加列 top 90->100，墨跡頂與目前溫度
+  數字墨跡頂對齊（皆 105，2026-12-21 使用者微調），
+  墨跡底 116 距高低溫墨跡頂約 118 不重疊，幾何測試斷言。

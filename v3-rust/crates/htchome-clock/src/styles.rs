@@ -59,6 +59,29 @@ use crate::animation::{
 };
 use crate::platform::{DemoKind, SharedState, apply_main_window_behavior, pop_up_context_menu};
 
+/// 資訊文字放大倍率（2026-12-21 使用者要求時鐘所有文字
+/// 再放大一些）：日期/溫度/高低溫/地點/狀況/風速濕度/
+/// 預報列/類比與雙時鐘名稱等資訊文字字級與行高統一
+/// 乘 1.12，涵蓋全部樣式；翻頁數字為圖片不變，設定
+/// 視窗文字不套用。各樣式容器（Sense4 資訊列列高、
+/// Modern 右欄 top、Sense4Wide 地點/狀況 top、預報
+/// 內容高公式）已同步微調容納，幾何測試斷言不溢出。
+pub const INFO_TEXT_SCALE: f32 = 1.12;
+
+/// Wide 系列預報列與額外天氣資訊的額外放大倍率
+/// （2026-12-21 使用者追加：在 INFO_TEXT_SCALE 1.12
+/// 基礎上再放大約 18%）。Wide 預報圖示 48->56、
+/// 高低溫/星期字級乘此倍率，面板同步加高（Sense4Wide
+/// 家族 74->86、展開高 309->321；WideFlipClock 玻璃
+/// 72->84、黑底 55->67，視窗高不變）；非 Wide 預報列
+/// 維持現況。額外資訊（風速/濕度）文字同倍率放大，
+/// 涵蓋全部有此資訊的樣式，圖示同步略放大。
+pub const WIDE_FORECAST_SCALE: f32 = 1.18;
+pub const DETAIL_TEXT_SCALE: f32 = 1.18;
+/// Wide 系列預報面板高（Sense4Wide/GlassWide/
+/// HyperGlassWide 共用；WideFlipClock 玻璃高 84）。
+pub const SENSE4_WIDE_FORECAST_PANEL_H: f32 = 86.0;
+
 /// 啟動樣式環境變數覆寫（測試用；值為 ClockStyle 名稱，不分大小寫）。
 pub fn style_from_env() -> Option<ClockStyle> {
     let value = std::env::var("HTC_HOME_CLOCK_STYLE").ok()?;
@@ -97,18 +120,23 @@ pub fn parse_style_name(name: &str) -> Option<ClockStyle> {
 pub const MODERN_FORECAST_PANEL_TOP: f32 = 216.0;
 pub const MODERN_FORECAST_PANEL_H: f32 = 76.0;
 pub const MODERN_FORECAST_ROW_TOP: f32 = 212.0;
-pub const MODERN_FORECAST_CONTENT_H: f32 = 56.0 + (15.0 - 8.0) + (14.0 - 2.0);
+pub const MODERN_FORECAST_CONTENT_H: f32 =
+    56.0 + (15.0 * INFO_TEXT_SCALE - 8.0) + (14.0 * INFO_TEXT_SCALE - 2.0);
 pub const MODERN_FORECAST_GLASS_TOP: f32 = 200.0;
 pub const MODERN_FORECAST_GLASS_H: f32 = 112.0;
 pub const MODERN_FORECAST_WINDOW_H: f32 = 320.0;
-/// Wide/Sense4Wide 共用預報列內容高：圖示48 + 星期
-/// 行高14 = 62（前版預設行高約17，Wide 星期墨跡距
-/// 面板底僅約3）。
-pub const WIDE_FORECAST_CONTENT_H: f32 = 48.0 + 14.0;
+/// Wide/Sense4Wide 共用預報列內容高：圖示56 + 星期
+/// 行高 14*1.12*1.18 約 18.5 = 74.5，落在加高後的
+/// 面板（Sense4Wide 高86、列偏移6；Wide 黑底
+/// 197..264、列 top186）內。
+pub const WIDE_FORECAST_ICON_SIZE: f32 = 56.0;
+pub const WIDE_FORECAST_CONTENT_H: f32 =
+    WIDE_FORECAST_ICON_SIZE + 14.0 * INFO_TEXT_SCALE * WIDE_FORECAST_SCALE;
 /// Sense4/Glass/HyperGlass 預報列內容高：星期 mt4/行高14
 /// + 圖示42/mt-3 + 高低溫行高15/mt-6 = 66，面板高74。
 #[cfg(test)]
-pub const SENSE4_FORECAST_CONTENT_H: f32 = (4.0 + 14.0) + (42.0 - 3.0) + (15.0 - 6.0);
+pub const SENSE4_FORECAST_CONTENT_H: f32 =
+    (4.0 + 14.0 * INFO_TEXT_SCALE) + (42.0 - 3.0) + (15.0 * INFO_TEXT_SCALE - 6.0);
 
 /// 各樣式視窗尺寸（原版 XAML Width/Height；Sense4/FlipClock/Modern
 /// 預報展開時視窗變高，Wide 視窗高度固定、預報只淡入）。
@@ -156,7 +184,7 @@ pub fn style_window_size(style: ClockStyle, show_forecast: bool) -> (f32, f32) {
         | ClockStyle::GlassWideFlipClock
         | ClockStyle::HyperGlassWideFlipClock => (
             744.0 + SENSE4_WIDE_PAD_X + SENSE4_WIDE_PAD_RIGHT,
-            if show_forecast { 309.0 } else { 223.0 } + SENSE4_WIDE_PAD_BOTTOM,
+            if show_forecast { 321.0 } else { 223.0 } + SENSE4_WIDE_PAD_BOTTOM,
         ),
         // NoWeather：原版視窗 300x180（Grid Margin 0,35,0,40），
         // 底板下緣 139、牌可見下緣約 148；下方 32 為透明區，
@@ -198,11 +226,11 @@ pub fn style_hit_rects(style: ClockStyle, show_forecast: bool) -> Vec<HitRect> {
             rects
         }
         // 主面板 7,40,486,129 + 牌面突出至頂；預報玻璃
-        // y189..261（收合時預報不顯示，該區透明穿透）。
+        // y189..273（收合時預報不顯示，該區透明穿透）。
         ClockStyle::WideFlipClock => {
             let mut rects = vec![(0.0, 0.0, 500.0, 175.0)];
             if show_forecast {
-                rects.push((0.0, 189.0, 500.0, 72.0));
+                rects.push((0.0, 189.0, 500.0, 84.0));
             }
             rects
         }
@@ -218,7 +246,7 @@ pub fn style_hit_rects(style: ClockStyle, show_forecast: bool) -> Vec<HitRect> {
         }
         // 內容右移 PAD_X：牌面+面板 (54,0,726,215)，
         // 天氣圖示盒突出面板右緣 (623,4,192,192)，
-        // 預報列 (54,227,726,74)。左/右/下透明留空穿透。
+        // 預報列 (54,227,726,86)。左/右/下透明留空穿透。
         ClockStyle::Sense4WideFlipClock
         | ClockStyle::GlassWideFlipClock
         | ClockStyle::HyperGlassWideFlipClock => {
@@ -227,7 +255,12 @@ pub fn style_hit_rects(style: ClockStyle, show_forecast: bool) -> Vec<HitRect> {
                 (SENSE4_WIDE_PAD_X + 575.0, 4.0, 192.0, 192.0),
             ];
             if show_forecast {
-                rects.push((SENSE4_WIDE_PAD_X + 6.0, 227.0, 726.0, 74.0));
+                rects.push((
+                    SENSE4_WIDE_PAD_X + 6.0,
+                    227.0,
+                    726.0,
+                    SENSE4_WIDE_FORECAST_PANEL_H,
+                ));
             }
             rects
         }
@@ -1276,7 +1309,7 @@ fn text_at(scale: f32, text: String, left: f32, top: f32, font_size: f32) -> Div
         .absolute()
         .left(px(left))
         .top(px(top))
-        .text_size(px(font_size))
+        .text_size(px(font_size * INFO_TEXT_SCALE))
         .text_color(rgb(0xffffff))
         .whitespace_nowrap()
         .child(text)
@@ -1595,8 +1628,8 @@ impl StyledClockView {
         // 故取 -2）。高低溫行高14，兩行底不超出溫度底。
         let mut row = div().flex().items_start().mt(px(-2.0)).child(
             div()
-                .text_size(px(temp_size))
-                .line_height(px(temp_size * 1.25))
+                .text_size(px(temp_size * INFO_TEXT_SCALE))
+                .line_height(px(temp_size * 1.25 * INFO_TEXT_SCALE))
                 .text_color(rgb(0xffffff))
                 .child(labels.temperature.clone()),
         );
@@ -1607,8 +1640,8 @@ impl StyledClockView {
                     .flex_col()
                     .ml(px(5.0))
                     .mt(px(2.0))
-                    .text_size(px(12.0))
-                    .line_height(px(14.0))
+                    .text_size(px(12.0 * INFO_TEXT_SCALE))
+                    .line_height(px(14.0 * INFO_TEXT_SCALE))
                     .text_color(rgb(0xffffff))
                     .child(
                         div()
@@ -1635,7 +1668,7 @@ impl StyledClockView {
         let px = move |v: f32| gpui::px(v * scale);
         let (icon, text, is_humidity) = self.wind_humidity()?;
         let (icon_w, icon_h) = if is_humidity {
-            (16.0, 16.0)
+            (19.0, 19.0)
         } else {
             // 風速圖原 40x34 在各樣式附加列容器（16-22 高）
             // 被裁切成條紋（Sense4Wide 截圖），縮為 28x24。
@@ -1649,7 +1682,8 @@ impl StyledClockView {
                 .child(img(icon).w(px(icon_w)).h(px(icon_h)))
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(12.0 * INFO_TEXT_SCALE * DETAIL_TEXT_SCALE))
+                        .line_height(px(17.0))
                         .text_color(rgb(0xffffff))
                         .child(text),
                 ),
@@ -1757,8 +1791,10 @@ impl StyledClockView {
                         div()
                             .flex()
                             .mt(px(-8.0))
-                            .text_size(px(12.0))
-                            .line_height(px(15.0))
+                            // 欄寬僅 60.8，字級略降避免
+                            // 「26°/19°」貼齊分隔線/右緣。
+                            .text_size(px(11.5 * INFO_TEXT_SCALE))
+                            .line_height(px(15.0 * INFO_TEXT_SCALE))
                             .child(div().text_color(rgb(0xffffff)).child(high))
                             .child(div().text_color(rgb(0xd3d3d3)).child("/"))
                             .child(div().text_color(rgb(0xd3d3d3)).child(low)),
@@ -1766,8 +1802,8 @@ impl StyledClockView {
                     .child(
                         div()
                             .mt(px(-2.0))
-                            .text_size(px(11.0))
-                            .line_height(px(14.0))
+                            .text_size(px(11.0 * INFO_TEXT_SCALE))
+                            .line_height(px(14.0 * INFO_TEXT_SCALE))
                             .text_color(rgb(0xd3d3d3))
                             .child(label),
                     ),
@@ -1794,11 +1830,12 @@ impl StyledClockView {
                     .left(px(center - 1.0))
                     // 垂直置中於預報面板（使用者 2026-12-19
                     // 截圖：原 top26 使分隔線底貼面板底、未置中）：
-                    // 列 top 為面板 top+6，面板高 74、線高 40，
-                    // top = (74-40)/2 - 6 = 11，線中心 = 面板中心。
-                    .top(px(11.0))
+                    // 列 top 為面板 top+6，面板高 86、線高 48，
+                    // top = (86-48)/2 - 6 = 13，線中心 = 面板中心
+                    // （WideFlipClock 列中心同樣對齊）。
+                    .top(px(13.0))
                     .w(px(2.0))
-                    .h(px(40.0))
+                    .h(px(48.0))
                     .bg(rgba(0xffffff33)),
             );
         }
@@ -1818,22 +1855,22 @@ impl StyledClockView {
                         div()
                             .flex()
                             .items_center()
-                            .child(self.forecast_icon(index, sky_code, 48.0))
+                            .child(self.forecast_icon(index, sky_code, WIDE_FORECAST_ICON_SIZE))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .ml(px(4.0))
-                                    .text_size(px(14.0))
-                                    .line_height(px(16.0))
+                                    .ml(px(3.0))
+                                    .text_size(px(14.0 * INFO_TEXT_SCALE * WIDE_FORECAST_SCALE))
+                                    .line_height(px(16.0 * INFO_TEXT_SCALE * WIDE_FORECAST_SCALE))
                                     .child(div().text_color(rgb(0xffffff)).child(high))
                                     .child(div().text_color(rgb(0xd3d3d3)).child(low)),
                             ),
                     )
                     .child(
                         div()
-                            .text_size(px(12.0))
-                            .line_height(px(14.0))
+                            .text_size(px(12.0 * INFO_TEXT_SCALE * WIDE_FORECAST_SCALE))
+                            .line_height(px(14.0 * INFO_TEXT_SCALE * WIDE_FORECAST_SCALE))
                             .text_color(rgb(0xd3d3d3))
                             .child(label),
                     ),
@@ -1880,8 +1917,8 @@ impl StyledClockView {
                     .child(
                         div()
                             .mt(px(4.0))
-                            .text_size(px(12.0))
-                            .line_height(px(14.0))
+                            .text_size(px(12.0 * INFO_TEXT_SCALE))
+                            .line_height(px(14.0 * INFO_TEXT_SCALE))
                             .text_color(rgb(0xd3d3d3))
                             .child(label),
                     )
@@ -1893,8 +1930,8 @@ impl StyledClockView {
                     .child(
                         div()
                             .mt(px(-6.0))
-                            .text_size(px(13.0))
-                            .line_height(px(15.0))
+                            .text_size(px(13.0 * INFO_TEXT_SCALE))
+                            .line_height(px(15.0 * INFO_TEXT_SCALE))
                             .text_color(rgb(0xffffff))
                             .child(format!("{high} / {low}")),
                     ),
@@ -1930,7 +1967,7 @@ impl StyledClockView {
                         .left(px(106.0))
                         .top(px(135.0))
                         .w(px(292.0))
-                        .text_size(px(14.0))
+                        .text_size(px(14.0 * INFO_TEXT_SCALE))
                         .text_color(rgb(0xffffff))
                         .child(setup_location_label(&self.settings.common.language)),
                 );
@@ -1940,15 +1977,15 @@ impl StyledClockView {
                 let right = div()
                     .absolute()
                     .right(px(118.0))
-                    .top(px(131.0))
+                    .top(px(126.0))
                     .flex()
                     .flex_col()
                     .items_end()
                     .child(
                         div()
                             .mb(px(5.0))
-                            .text_size(px(16.0))
-                            .line_height(px(20.0))
+                            .text_size(px(16.0 * INFO_TEXT_SCALE))
+                            .line_height(px(20.0 * INFO_TEXT_SCALE))
                             .text_color(rgb(0xffffff))
                             .child(self.date_label()),
                     )
@@ -1975,7 +2012,7 @@ impl StyledClockView {
                             .left(px(106.0))
                             .top(px(135.0))
                             .w(px(100.0))
-                            .text_size(px(14.0))
+                            .text_size(px(14.0 * INFO_TEXT_SCALE))
                             .text_color(rgb(0xffffff))
                             .whitespace_nowrap()
                             .text_ellipsis()
@@ -1987,7 +2024,7 @@ impl StyledClockView {
                             .left(px(106.0))
                             .top(px(156.0))
                             .w(px(100.0))
-                            .text_size(px(13.0))
+                            .text_size(px(13.0 * INFO_TEXT_SCALE))
                             .text_color(rgb(0xffffff))
                             .child(labels.condition.clone()),
                     )
@@ -2038,7 +2075,7 @@ impl StyledClockView {
     /// 修正後與主玻璃底間距 20（預覽圖約 21），分界約 220.5，
     /// 位於黑底約 43% 處。
     const WIDE_FORECAST_GLASS_TOP: f32 = 189.0;
-    const WIDE_FORECAST_GLASS_H: f32 = 72.0;
+    const WIDE_FORECAST_GLASS_H: f32 = 84.0;
     /// 預報列 top：原版 ForecastPanel y180；使用者指出預報區
     /// 太靠上，下移 6 至 186，列底（圖示48+星期約14）約 248，
     /// 仍在黑底底 252 內。
@@ -2071,7 +2108,7 @@ impl StyledClockView {
                         .left(px(22.0))
                         .top(px(147.0))
                         .w(px(460.0))
-                        .text_size(px(14.0))
+                        .text_size(px(14.0 * INFO_TEXT_SCALE))
                         .text_color(rgb(0xffffff))
                         .child(setup_location_label(&self.settings.common.language)),
                 );
@@ -2092,7 +2129,7 @@ impl StyledClockView {
                             .left(px(280.0))
                             .top(px(125.0))
                             .w(px(170.0))
-                            .text_size(px(16.0))
+                            .text_size(px(16.0 * INFO_TEXT_SCALE))
                             .text_color(rgb(0xffffff))
                             .whitespace_nowrap()
                             .text_ellipsis()
@@ -2104,7 +2141,7 @@ impl StyledClockView {
                             .left(px(280.0))
                             .top(px(148.0))
                             .w(px(170.0))
-                            .text_size(px(13.0))
+                            .text_size(px(13.0 * INFO_TEXT_SCALE))
                             .text_color(rgb(0xffffff))
                             .child(labels.condition.clone()),
                     );
@@ -2127,7 +2164,7 @@ impl StyledClockView {
         }
         if self.forecast_visible() {
             root = root
-                .child(black_rounded(self.scale(), 8.0, 197.0, 484.0, 55.0, 4.0))
+                .child(black_rounded(self.scale(), 8.0, 197.0, 484.0, 67.0, 4.0))
                 .child(image_at(
                     self.scale(),
                     "clock-styles/wide_forecast_base.png",
@@ -2150,15 +2187,15 @@ impl StyledClockView {
     const SENSE4_INFO_TOP: f32 = 218.0;
     const SENSE4_INFO_H: f32 = 66.0;
     // 左三行 (top, line-height)：日期/地點/狀況，底 279 <= 284。
-    const SENSE4_LEFT_ROWS: [(f32, f32); 3] = [(224.0, 16.0), (241.0, 21.0), (263.0, 16.0)];
+    const SENSE4_LEFT_ROWS: [(f32, f32); 3] = [(221.0, 18.0), (241.0, 23.0), (266.0, 17.0)];
     // 右欄 (top, line-height)：大溫度/高低溫，底 280 <= 284。
-    const SENSE4_TEMP_ROW: (f32, f32) = (222.0, 40.0);
-    const SENSE4_HL_ROW: (f32, f32) = (264.0, 16.0);
+    const SENSE4_TEMP_ROW: (f32, f32) = (220.0, 43.0);
+    const SENSE4_HL_ROW: (f32, f32) = (265.0, 17.0);
     // 有附加資訊時右欄：附加列 220..236、溫度 236..268、
     // 高低溫 268..282，互不重疊且在資訊列 218..284 內。
-    const SENSE4_DETAIL_ROW: (f32, f32) = (220.0, 16.0);
-    const SENSE4_TEMP_ROW_DETAIL: (f32, f32) = (236.0, 32.0);
-    const SENSE4_HL_ROW_DETAIL: (f32, f32) = (268.0, 14.0);
+    const SENSE4_DETAIL_ROW: (f32, f32) = (219.0, 17.0);
+    const SENSE4_TEMP_ROW_DETAIL: (f32, f32) = (236.0, 33.0);
+    const SENSE4_HL_ROW_DETAIL: (f32, f32) = (269.0, 15.0);
     /// 天氣圖示顯示尺寸（中心 (200,212) 壓牌下緣與資訊列交界）。
     /// 使用者要求放大：116 -> 130（+12.1%）後再放大約 25% 至
     /// 162。資產 256x256 含透明邊距，實測 alpha>16 可見邊界
@@ -2223,7 +2260,7 @@ impl StyledClockView {
                         .left(px(26.0))
                         .top(px(242.0))
                         .w(px(348.0))
-                        .text_size(px(14.0))
+                        .text_size(px(14.0 * INFO_TEXT_SCALE))
                         .text_color(rgb(0xffffff))
                         .child(setup_location_label(&self.settings.common.language)),
                 );
@@ -2268,7 +2305,7 @@ impl StyledClockView {
                             .text_color(rgb(0xffffff))
                             .child(
                                 div()
-                                    .text_size(px(temp_size))
+                                    .text_size(px(temp_size * INFO_TEXT_SCALE))
                                     .line_height(px(temp_row.1))
                                     .child(labels.temperature.clone()),
                             )
@@ -2276,8 +2313,8 @@ impl StyledClockView {
                             .child(
                                 div()
                                     .mt(px(4.0))
-                                    .text_size(px(16.0))
-                                    .line_height(px(18.0))
+                                    .text_size(px(16.0 * INFO_TEXT_SCALE))
+                                    .line_height(px(18.0 * INFO_TEXT_SCALE))
                                     .child(unit.to_string()),
                             ),
                     );
@@ -2289,7 +2326,7 @@ impl StyledClockView {
                             .right(px(0.0))
                             .top(px(hl_row.0 - Self::SENSE4_INFO_TOP))
                             .h(px(hl_row.1))
-                            .text_size(px(hl_size))
+                            .text_size(px(hl_size * INFO_TEXT_SCALE))
                             .line_height(px(hl_row.1))
                             .text_color(rgb(0xffffff))
                             .child(format!("{} / {}", labels.high, labels.low)),
@@ -2317,7 +2354,7 @@ impl StyledClockView {
                             .left(px(26.0))
                             .top(px(Self::SENSE4_LEFT_ROWS[0].0))
                             .h(px(Self::SENSE4_LEFT_ROWS[0].1))
-                            .text_size(px(14.0))
+                            .text_size(px(14.0 * INFO_TEXT_SCALE))
                             .line_height(px(Self::SENSE4_LEFT_ROWS[0].1))
                             .text_color(rgb(0xffffff))
                             .whitespace_nowrap()
@@ -2330,7 +2367,7 @@ impl StyledClockView {
                             .top(px(Self::SENSE4_LEFT_ROWS[1].0))
                             .h(px(Self::SENSE4_LEFT_ROWS[1].1))
                             .w(px(150.0))
-                            .text_size(px(18.0))
+                            .text_size(px(18.0 * INFO_TEXT_SCALE))
                             .line_height(px(Self::SENSE4_LEFT_ROWS[1].1))
                             .text_color(rgb(0xffffff))
                             .whitespace_nowrap()
@@ -2344,7 +2381,7 @@ impl StyledClockView {
                             .top(px(Self::SENSE4_LEFT_ROWS[2].0))
                             .h(px(Self::SENSE4_LEFT_ROWS[2].1))
                             .w(px(130.0))
-                            .text_size(px(14.0))
+                            .text_size(px(14.0 * INFO_TEXT_SCALE))
                             .line_height(px(Self::SENSE4_LEFT_ROWS[2].1))
                             .text_color(rgb(0xffffff))
                             .whitespace_nowrap()
@@ -2422,7 +2459,7 @@ impl StyledClockView {
     /// （放大後先至 720，再依使用者要求左移 14、10、15、10），
     /// 圖示盒 575..767 x 4..196。資產 alpha>16
     /// 逐列量測（44 個圖示）：日期列（y63..83）可見左緣
-    /// 最左約 578.8、附加資訊列（y90..114）與高低溫列
+    /// 最左約 578.8、附加資訊列（y100..124）與高低溫列
     /// 最左 575（盒左緣）、可見右緣最右約 765.5（超出
     /// 面板右緣 732 約 33.5 如參考圖，視窗右留空 40 後
     /// 右緣 784 不裁切）、太陽（weather_1）可見約
@@ -2442,23 +2479,24 @@ impl StyledClockView {
     /// 面板（732）內，文字繪於圖示之上不被遮擋。
     const SENSE4_WIDE_HL_SIZE: f32 = 17.0;
     const SENSE4_WIDE_HL_GAP: f32 = 7.0;
-    const SENSE4_WIDE_HL_MT: f32 = 25.0;
-    /// 風速/濕度附加列（2026-12-19 移至高低溫正上方）：
-    /// top90 高24（底114），介於日期盒底83與高低溫盒
-    /// 頂121之間，距日期墨跡底80與高低溫墨跡頂124各
-    /// 約10；右緣572與高低溫墨跡右緣570
+    const SENSE4_WIDE_HL_MT: f32 = 27.0;
+    /// 風速/濕度附加列（2026-12-19 移至高低溫正上方；
+    /// 2026-12-21 使用者要求下移，頂部與目前溫度頂部
+    /// 對齊）：top100 高24（底124），截圖墨跡量測濕度
+    /// 文字墨跡頂與大溫度數字墨跡頂同為105，墨跡底116
+    /// 距高低溫墨跡頂約118留2不重疊；右緣572與高低溫墨跡右緣570
     /// 對齊且 < 圖示可見左緣575。濕度列
     /// 寬約41、風速列（11 km/h）寬約81、墨跡左緣約
     /// 497 > 大溫度單位墨跡右緣493，不互相遮擋。
-    const SENSE4_WIDE_DETAIL_TOP: f32 = 90.0;
+    const SENSE4_WIDE_DETAIL_TOP: f32 = 100.0;
     const SENSE4_WIDE_DETAIL_H: f32 = 24.0;
     const SENSE4_WIDE_DETAIL_RIGHT: f32 = 572.0;
     /// 日期最大寬：資訊 x418 + 168 = 586；圖示左移後日期列
     /// 可見左緣最左約 578.8，日期改繪於圖示之上（見
     /// render_sense4_wide）不被遮擋，超長格式省略號截斷。
     const SENSE4_WIDE_DATE_MAX_W: f32 = 168.0;
-    const SENSE4_WIDE_LOCATION_TOP: f32 = 154.0;
-    const SENSE4_WIDE_CONDITION_TOP: f32 = 182.0;
+    const SENSE4_WIDE_LOCATION_TOP: f32 = 151.0;
+    const SENSE4_WIDE_CONDITION_TOP: f32 = 180.0;
     /// 預報列 top：面板底 215 + Gap 12（2026-12-19 使用者
     /// 要求加大，原 Gap 4）；展開內容高 309。
     const SENSE4_WIDE_FORECAST_TOP: f32 = 227.0;
@@ -2485,7 +2523,7 @@ impl StyledClockView {
             .w(gpui::px(Self::SENSE4_WIDE_CONTENT_W * scale))
             .h(gpui::px(
                 (if self.forecast_visible() {
-                    309.0
+                    321.0
                 } else {
                     223.0
                 }) * scale,
@@ -2523,9 +2561,9 @@ impl StyledClockView {
             .left(px(Self::SENSE4_WIDE_INFO_X))
             .top(px(Self::SENSE4_WIDE_DATE_TOP))
             .w(px(Self::SENSE4_WIDE_DATE_MAX_W))
-            .h(px(20.0))
-            .text_size(px(17.0))
-            .line_height(px(20.0))
+            .h(px(23.0))
+            .text_size(px(17.0 * INFO_TEXT_SCALE))
+            .line_height(px(20.0 * INFO_TEXT_SCALE))
             .text_color(rgb(0xffffff))
             .whitespace_nowrap()
             .text_ellipsis()
@@ -2538,7 +2576,7 @@ impl StyledClockView {
                         .left(px(Self::SENSE4_WIDE_INFO_X))
                         .top(px(130.0))
                         .w(px(302.0))
-                        .text_size(px(14.0))
+                        .text_size(px(14.0 * INFO_TEXT_SCALE))
                         .text_color(rgb(0xffffff))
                         .child(setup_location_label(&self.settings.common.language)),
                 );
@@ -2557,22 +2595,22 @@ impl StyledClockView {
                     .absolute()
                     .left(px(Self::SENSE4_WIDE_INFO_X))
                     .top(px(Self::SENSE4_WIDE_TEMP_TOP))
-                    .h(px(50.0))
+                    .h(px(56.0))
                     .flex()
                     .items_start()
                     .text_color(rgb(0xffffff))
                     .whitespace_nowrap()
                     .child(
                         div()
-                            .text_size(px(46.0))
-                            .line_height(px(50.0))
+                            .text_size(px(46.0 * INFO_TEXT_SCALE))
+                            .line_height(px(50.0 * INFO_TEXT_SCALE))
                             .child(temperature),
                     )
                     .child(
                         div()
                             .mt(px(2.0))
-                            .text_size(px(23.0))
-                            .line_height(px(26.0))
+                            .text_size(px(23.0 * INFO_TEXT_SCALE))
+                            .line_height(px(26.0 * INFO_TEXT_SCALE))
                             .child(unit.to_string()),
                     );
                 if self.settings.show_high_low && !labels.high.is_empty() {
@@ -2582,14 +2620,16 @@ impl StyledClockView {
                             .mt(px(Self::SENSE4_WIDE_HL_MT))
                             .flex()
                             .items_start()
-                            .text_size(px(Self::SENSE4_WIDE_HL_SIZE))
-                            .line_height(px(20.0))
+                            .text_size(px(Self::SENSE4_WIDE_HL_SIZE * INFO_TEXT_SCALE))
+                            .line_height(px(20.0 * INFO_TEXT_SCALE))
                             .child(div().child(high))
                             .child(
                                 div()
                                     .mt(px(1.0))
-                                    .text_size(px(Self::SENSE4_WIDE_HL_SIZE / 2.0))
-                                    .line_height(px(10.0))
+                                    .text_size(
+                                        px(Self::SENSE4_WIDE_HL_SIZE / 2.0 * INFO_TEXT_SCALE),
+                                    )
+                                    .line_height(px(10.0 * INFO_TEXT_SCALE))
                                     .child(unit.to_string()),
                             )
                             .child(div().child("/"))
@@ -2597,8 +2637,10 @@ impl StyledClockView {
                             .child(
                                 div()
                                     .mt(px(1.0))
-                                    .text_size(px(Self::SENSE4_WIDE_HL_SIZE / 2.0))
-                                    .line_height(px(10.0))
+                                    .text_size(
+                                        px(Self::SENSE4_WIDE_HL_SIZE / 2.0 * INFO_TEXT_SCALE),
+                                    )
+                                    .line_height(px(10.0 * INFO_TEXT_SCALE))
                                     .child(unit.to_string()),
                             ),
                     );
@@ -2622,10 +2664,10 @@ impl StyledClockView {
                             .top(px(Self::SENSE4_WIDE_LOCATION_TOP))
                             // 寬 156：右緣 574 < 圖示盒左緣 575，
                             // 長地名省略號截斷不鑽到圖示下方。
-                            .w(px(156.0))
-                            .h(px(26.0))
-                            .text_size(px(22.0))
-                            .line_height(px(26.0))
+                            .w(px(168.0))
+                            .h(px(29.0))
+                            .text_size(px(22.0 * INFO_TEXT_SCALE))
+                            .line_height(px(26.0 * INFO_TEXT_SCALE))
                             .text_color(rgb(0xffffff))
                             .whitespace_nowrap()
                             .text_ellipsis()
@@ -2636,10 +2678,10 @@ impl StyledClockView {
                             .absolute()
                             .left(px(Self::SENSE4_WIDE_INFO_X))
                             .top(px(Self::SENSE4_WIDE_CONDITION_TOP))
-                            .w(px(150.0))
-                            .h(px(21.0))
-                            .text_size(px(17.0))
-                            .line_height(px(21.0))
+                            .w(px(168.0))
+                            .h(px(24.0))
+                            .text_size(px(17.0 * INFO_TEXT_SCALE))
+                            .line_height(px(21.0 * INFO_TEXT_SCALE))
                             .text_color(rgb(0xffffff))
                             .whitespace_nowrap()
                             .text_ellipsis()
@@ -2693,7 +2735,7 @@ impl StyledClockView {
                     panel_x,
                     Self::SENSE4_WIDE_FORECAST_TOP,
                     panel_w,
-                    74.0,
+                    SENSE4_WIDE_FORECAST_PANEL_H,
                     Self::SENSE4_WIDE_PANEL_RADIUS,
                     self.settings.hyper_glass_opacity as f32,
                 ))
@@ -2704,7 +2746,7 @@ impl StyledClockView {
                 ));
         }
         let height = if self.forecast_visible() {
-            309.0
+            321.0
         } else {
             223.0
         };
@@ -2833,7 +2875,7 @@ impl StyledClockView {
                     .child(
                         div()
                             .max_w(px(max_width))
-                            .text_size(px(14.0))
+                            .text_size(px(14.0 * INFO_TEXT_SCALE))
                             .text_color(rgb(0xffffff))
                             .whitespace_nowrap()
                             .text_ellipsis()
@@ -2898,7 +2940,7 @@ impl StyledClockView {
                     .top(px(center_y + offset_y - font_size / 2.0))
                     .w(px(80.0))
                     .text_center()
-                    .text_size(px(font_size))
+                    .text_size(px(font_size * INFO_TEXT_SCALE))
                     .text_color(color)
                     .whitespace_nowrap()
                     .child(text)
@@ -3088,7 +3130,7 @@ impl Render for StyledClockView {
                             (ox + x) * scale,
                             Self::SENSE4_WIDE_FORECAST_TOP * scale,
                             w * scale,
-                            74.0 * scale,
+                            SENSE4_WIDE_FORECAST_PANEL_H * scale,
                             Self::SENSE4_WIDE_PANEL_RADIUS * scale,
                         ));
                     }
@@ -3189,8 +3231,8 @@ mod tests {
         assert_eq!(gap, 20.0);
         let fc_boundary = StyledClockView::WIDE_FORECAST_GLASS_TOP
             + StyledClockView::WIDE_FORECAST_GLASS_H * 35.0 / 80.0;
-        assert!((0.35..0.55).contains(&((fc_boundary - 197.0) / 55.0)));
-        assert!(StyledClockView::WIDE_FORECAST_ROW_TOP + 48.0 + 14.0 <= 252.0);
+        assert!((0.35..0.55).contains(&((fc_boundary - 197.0) / 67.0)));
+        assert!(StyledClockView::WIDE_FORECAST_ROW_TOP + WIDE_FORECAST_CONTENT_H <= 264.0);
         assert!(
             StyledClockView::WIDE_FORECAST_GLASS_TOP + StyledClockView::WIDE_FORECAST_GLASS_H
                 <= 275.0
@@ -3246,16 +3288,18 @@ mod tests {
         assert!(hl_ink_right < icon_box_left);
         assert!(hl_ink_right <= x + w);
         assert!(StyledClockView::SENSE4_WIDE_INFO_X + 156.0 < icon_box_left);
-        // 附加資訊列在高低溫正上方、日期下方：top90 高24
-        // 介於日期盒底83與高低溫盒頂（96+25=121）之間，
+        // 附加資訊列在高低溫正上方、日期下方，頂部與
+        // 目前溫度數字墨跡頂對齊（皆105）：top100 高24，
+        // 底124 與高低溫盒頂123 容器重疊1但墨跡不重疊，
         // 右緣572 < 附加列 alpha>16 可見左緣575（盒左緣），
         // 風速列墨跡左緣約497 > 大溫度單位墨跡右緣493。
         let detail_top = StyledClockView::SENSE4_WIDE_DETAIL_TOP;
+        assert_eq!(detail_top, StyledClockView::SENSE4_WIDE_TEMP_TOP + 4.0);
         let detail_bottom = detail_top + StyledClockView::SENSE4_WIDE_DETAIL_H;
-        assert!(StyledClockView::SENSE4_WIDE_DATE_TOP + 20.0 <= detail_top);
+        assert!(StyledClockView::SENSE4_WIDE_DATE_TOP + 23.0 <= detail_top);
         assert!(
             detail_bottom
-                <= StyledClockView::SENSE4_WIDE_TEMP_TOP + StyledClockView::SENSE4_WIDE_HL_MT
+                <= StyledClockView::SENSE4_WIDE_TEMP_TOP + StyledClockView::SENSE4_WIDE_HL_MT + 1.0
         );
         assert!(StyledClockView::SENSE4_WIDE_DETAIL_RIGHT < icon_box_left);
         assert!(StyledClockView::SENSE4_WIDE_DETAIL_RIGHT - 75.0 > 493.0);
@@ -3275,8 +3319,8 @@ mod tests {
         );
         assert!(StyledClockView::SENSE4_WIDE_CONDITION_TOP + 21.0 <= y + h);
         assert_eq!(StyledClockView::SENSE4_WIDE_FORECAST_TOP - (y + h), 12.0);
-        assert!(StyledClockView::SENSE4_WIDE_FORECAST_TOP + 74.0 <= 309.0);
-        assert!(StyledClockView::SENSE4_WIDE_FORECAST_TOP + 6.0 + 48.0 + 14.0 <= 301.0);
+        assert!(StyledClockView::SENSE4_WIDE_FORECAST_TOP + SENSE4_WIDE_FORECAST_PANEL_H <= 321.0);
+        assert!(StyledClockView::SENSE4_WIDE_FORECAST_TOP + 6.0 + WIDE_FORECAST_CONTENT_H <= 321.0);
     }
 
     #[test]
@@ -3338,7 +3382,7 @@ mod tests {
         );
         assert_eq!(
             style_window_size(ClockStyle::Sense4WideFlipClock, true),
-            (832.0, 341.0)
+            (832.0, 353.0)
         );
         assert_eq!(
             style_window_size(ClockStyle::AnalogClockBig, false),
@@ -3374,14 +3418,15 @@ mod tests {
         // Wide：附加列 top92 高24，底116 < 地點 top125，
         // 溫度列底約96 以文字基線計不遮高低溫（Wide 無高低溫列）。
         assert!(92.0 + 24.0 < 125.0);
-        // Sense4Wide：附加列 top90 高24，介於日期盒
-        // （63..83）與高低溫盒頂121之間、右緣572 <
+        // Sense4Wide：附加列 top100 高24，墨跡頂與目前溫度
+        // 數字墨跡頂（105）對齊、右緣572 <
         // 圖示盒左緣575，與日期/高低溫/圖示皆不重疊。
         let detail_top = StyledClockView::SENSE4_WIDE_DETAIL_TOP;
-        assert!(StyledClockView::SENSE4_WIDE_DATE_TOP + 20.0 <= detail_top);
+        assert_eq!(detail_top, StyledClockView::SENSE4_WIDE_TEMP_TOP + 4.0);
+        assert!(StyledClockView::SENSE4_WIDE_DATE_TOP + 23.0 <= detail_top);
         assert!(
             detail_top + StyledClockView::SENSE4_WIDE_DETAIL_H
-                <= StyledClockView::SENSE4_WIDE_TEMP_TOP + StyledClockView::SENSE4_WIDE_HL_MT
+                <= StyledClockView::SENSE4_WIDE_TEMP_TOP + StyledClockView::SENSE4_WIDE_HL_MT + 1.0
         );
         assert!(StyledClockView::SENSE4_WIDE_DETAIL_RIGHT < 575.0);
     }
@@ -3435,8 +3480,8 @@ mod tests {
         // Wide 預報列 top = 面板 top + 6，面板高 74；
         // 分隔線 top 11、高 40，中心與面板中心重合。
         let row_offset = 6.0f32;
-        let divider_center = row_offset + 11.0 + 40.0 / 2.0;
-        assert!((divider_center - 74.0 / 2.0).abs() < 1e-4);
+        let divider_center = row_offset + 13.0 + 48.0 / 2.0;
+        assert!((divider_center - SENSE4_WIDE_FORECAST_PANEL_H / 2.0).abs() < 1e-4);
         // Sense4 分隔線 top 8、高 58，面板高 74，同樣置中。
         assert!((8.0f32 + 58.0 / 2.0 - 74.0 / 2.0).abs() < 1e-4);
     }
@@ -3481,17 +3526,26 @@ mod tests {
                 <= MODERN_FORECAST_PANEL_TOP + MODERN_FORECAST_PANEL_H
         );
         assert!(MODERN_FORECAST_GLASS_TOP + MODERN_FORECAST_GLASS_H <= MODERN_FORECAST_WINDOW_H);
-        assert!(StyledClockView::WIDE_FORECAST_ROW_TOP + WIDE_FORECAST_CONTENT_H <= 252.0);
+        assert!(StyledClockView::WIDE_FORECAST_ROW_TOP + WIDE_FORECAST_CONTENT_H <= 264.0);
         assert!(288.0 + SENSE4_FORECAST_CONTENT_H <= 288.0 + 74.0);
+        // Wide 欄寬 484/5=96.8：圖示56 + 間距3 + 高低溫
+        // 「26°」以 0.6em 估寬（字級 14*1.12*1.18）不貼欄界；
+        // Sense4Wide 欄寬 726/5=145.2 更寬裕。
+        let hl_est = 3.0 * 14.0 * INFO_TEXT_SCALE * WIDE_FORECAST_SCALE * 0.6;
+        assert!(WIDE_FORECAST_ICON_SIZE + 3.0 + hl_est <= 484.0 / 5.0);
+        assert!(WIDE_FORECAST_ICON_SIZE + 3.0 + hl_est <= 726.0 / 5.0 - 20.0);
         assert!(
             StyledClockView::SENSE4_WIDE_FORECAST_TOP + 6.0 + WIDE_FORECAST_CONTENT_H
-                <= StyledClockView::SENSE4_WIDE_FORECAST_TOP + 74.0
+                <= StyledClockView::SENSE4_WIDE_FORECAST_TOP + SENSE4_WIDE_FORECAST_PANEL_H
         );
         // Modern 溫度盒底：右欄 top131 + 日期行高20 + mb5
         // + 溫度 mt-2 + 溫度行高40 = 194 <= 底板底200；
         // 高低溫盒底 131+20+5-2+2+14*2 = 184。
-        assert!(131.0 + 20.0 + 5.0 - 2.0 + 40.0 <= 200.0);
-        assert!(131.0 + 20.0 + 5.0 - 2.0 + 2.0 + 14.0 * 2.0 <= 194.0);
+        assert!(126.0 + 20.0 * INFO_TEXT_SCALE + 5.0 - 2.0 + 40.0 * INFO_TEXT_SCALE <= 200.0);
+        assert!(
+            126.0 + 20.0 * INFO_TEXT_SCALE + 5.0 - 2.0 + 2.0 + 14.0 * INFO_TEXT_SCALE * 2.0
+                <= 194.0
+        );
     }
 
     #[test]
