@@ -2383,6 +2383,35 @@ pub fn forecast_container(
         .into_any_element()
 }
 
+/// 預報列天氣圖示依序淡入：欄位 index 決定延遲
+/// （每欄 +90ms），單一圖示淡入 350ms、ease-out。
+/// 動畫 id 含 index + sky_code：首次顯示與圖示變更
+/// （sky_code 改變）時重新觸發，相同圖示的天氣刷新
+/// 不重播；收合後再展開元素重新掛載會再播一次，
+/// 符合「首次顯示」語意。GPUI Animation 無 delay，
+/// 以總時長 = 延遲 + 淡入、animator 內映射進度實現。
+pub fn forecast_icon_fade<E>(element: E, index: usize, sky_code: i32) -> AnyElement
+where
+    E: IntoElement + gpui::Styled + 'static,
+{
+    const FADE_MS: f32 = 350.0;
+    const STAGGER_MS: f32 = 90.0;
+    let delay = index as f32 * STAGGER_MS;
+    let total = delay + FADE_MS;
+    element
+        .with_animation(
+            SharedString::from(format!("forecast-icon-{index}-{sky_code}")),
+            Animation::new(Duration::from_millis(total as u64)),
+            move |el, delta| {
+                let p = ((delta * total - delay) / FADE_MS).clamp(0.0, 1.0);
+                // ease-out cubic
+                let eased = 1.0 - (1.0 - p).powi(3);
+                el.opacity(eased)
+            },
+        )
+        .into_any_element()
+}
+
 /// Refresh 進度條（原版 WeatherRefreshProgressBar：Height 30、底部、
 /// IsIndeterminate、水平漸層 OpacityMask 中央最亮）。
 pub fn refresh_progress_bar(scale: f32) -> AnyElement {

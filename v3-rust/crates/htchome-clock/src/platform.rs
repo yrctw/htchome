@@ -625,6 +625,37 @@ pub fn pop_up_context_menu(
 ) {
 }
 
+/// 目前樣式/預報狀態的滑鼠可互動矩形（設計座標）與
+/// 視窗設計尺寸。預報列僅在實際顯示時可互動
+/// （show_forecast + show_weather + 有地點，與各樣式
+/// forecast_visible 判定一致；無地點時預報不顯示）。
+pub fn hit_rects_for(settings: &ClockSettings) -> (Vec<crate::styles::HitRect>, (f32, f32)) {
+    let forecast = settings.show_forecast
+        && settings.show_weather
+        && settings
+            .location_code
+            .as_deref()
+            .is_some_and(|c| !c.is_empty());
+    (
+        crate::styles::style_hit_rects(settings.style, forecast),
+        crate::styles::style_window_size(settings.style, forecast),
+    )
+}
+
+/// 滑鼠互動範圍限底版+預報列、透明空白 click-through：
+/// macOS 以輪詢游標位置動態切換 NSWindow
+/// ignoresMouseEvents（游標在矩形外且無按鍵按下時
+/// 穿透到桌面圖示；按鍵按下中不穿透，避免拖曳中斷）。
+/// Windows 由 subclass WM_NCHITTEST 回 HTTRANSPARENT
+/// 處理（見 windows 模組），此處 no-op。
+#[cfg(target_os = "macos")]
+pub fn update_click_through(window: &Window, settings: &ClockSettings) {
+    macos::update_click_through(window, settings);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn update_click_through(_window: &Window, _settings: &ClockSettings) {}
+
 /// 開始拖曳主視窗（左鍵按下且未 Pin 時呼叫）。
 /// macOS 走 GPUI 實作；Windows GPUI 未實作，改 Win32 訊息（見 windows 模組）。
 #[cfg(target_os = "windows")]
@@ -1211,6 +1242,40 @@ mod macos {
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
             let _: () = msg_send![app, activateIgnoringOtherApps: true];
             let _: () = msg_send![ns_window, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
+        }
+    }
+
+    pub fn update_click_through(window: &Window, settings: &ClockSettings) {
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+        let Some(ns_window) = ns_window(window) else {
+            return;
+        };
+        let (rects, (design_w, _design_h)) = super::hit_rects_for(settings);
+        // SAFETY: 主執行緒 AppKit 呼叫；NSEvent 類別方法
+        // mouseLocation（螢幕座標、左下原點）與
+        // pressedMouseButtons 為公開 API。
+        unsafe {
+            let buttons: usize = msg_send![class!(NSEvent), pressedMouseButtons];
+            let frame: objc2_foundation::NSRect = msg_send![ns_window, frame];
+            let mouse: objc2_foundation::NSPoint = msg_send![class!(NSEvent), mouseLocation];
+            // 換算為設計座標（左上原點）：視窗實際寬 /
+            // 設計寬 = Widget Size scale（points）。
+            let scale = if design_w > 0.0 {
+                (frame.size.width / design_w as f64) as f32
+            } else {
+                1.0
+            };
+            let local_x = ((mouse.x - frame.origin.x) as f32) / scale;
+            let local_y = ((frame.size.height - (mouse.y - frame.origin.y)) as f32) / scale;
+            let inside = crate::styles::point_in_hit_rects(&rects, local_x, local_y);
+            // 按鍵按下中（拖曳/點擊進行中）永不穿透。
+            let ignore = !inside && buttons == 0;
+            let current: bool = msg_send![ns_window, ignoresMouseEvents];
+            if current != ignore {
+                let _: () = msg_send![ns_window, setIgnoresMouseEvents: ignore];
+            }
         }
     }
 

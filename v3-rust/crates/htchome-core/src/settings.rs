@@ -114,6 +114,15 @@ pub struct CommonSettings {
     /// default_font）。非原版欄位；舊設定檔缺此欄位時以空字串
     /// 補齊（serde default），相容。
     pub font_family: String,
+    /// 視窗所在螢幕的穩定識別（GPUI PlatformDisplay::uuid，文件保證
+    /// 可持久化跨重啟；Windows 由裝置名稱衍生）。空字串 = 未記錄
+    /// （舊設定檔）。非原版欄位，serde default 相容。
+    pub monitor_uuid: String,
+    /// 視窗左上角相對所在螢幕左上角的邏輯座標偏移；None = 未記錄。
+    /// 還原時以螢幕目前 bounds 原點 + 偏移定位，螢幕排列/解析度
+    /// 變更後仍落在同一螢幕對應位置（再夾回螢幕內）。
+    pub monitor_rel_left: Option<f64>,
+    pub monitor_rel_top: Option<f64>,
 }
 
 impl Default for CommonSettings {
@@ -136,6 +145,9 @@ impl Default for CommonSettings {
             options_width: 520.0,
             options_height: 480.0,
             font_family: String::new(),
+            monitor_uuid: String::new(),
+            monitor_rel_left: None,
+            monitor_rel_top: None,
         }
     }
 }
@@ -412,6 +424,94 @@ impl Default for PhotosSettings {
     }
 }
 
+/// 一台螢幕的邏輯座標矩形（還原位置計算用，平台無關）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DisplayRect {
+    pub uuid: String,
+    pub left: f64,
+    pub top: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// 決定主視窗還原位置：回傳 (螢幕索引, origin_left, origin_top)。
+///
+/// 優先序：
+/// 1. 已記錄 monitor_uuid 且該螢幕仍存在 → 螢幕原點 + 相對偏移
+///    （偏移缺失時退回絕對 left/top 換算的相對值），夾回螢幕內。
+/// 2. 絕對 left/top 落在任一螢幕內（容忍 50 單位邊界外）→ 該螢幕，
+///    夾回螢幕內（舊設定檔、螢幕被移除但座標仍落在其他螢幕）。
+/// 3. 都不符合 → None，呼叫端置中於主螢幕。
+///
+/// 注意：呼叫端必須把回傳螢幕的 DisplayId 傳給 GPUI
+/// WindowOptions.display_id。GPUI Windows 開窗時若未指定 display，
+/// 預設主螢幕，且 bounds 中心不在該螢幕時會改用主螢幕
+/// default_bounds——這正是副螢幕位置還原失敗的根因。
+pub fn restore_window_origin(
+    common: &CommonSettings,
+    displays: &[DisplayRect],
+    window_width: f64,
+    window_height: f64,
+) -> Option<(usize, f64, f64)> {
+    let clamp_into = |d: &DisplayRect, x: f64, y: f64| {
+        let x = if window_width <= d.width {
+            x.clamp(d.left, d.left + d.width - window_width)
+        } else {
+            x
+        };
+        let y = if window_height <= d.height {
+            y.clamp(d.top, d.top + d.height - window_height)
+        } else {
+            y
+        };
+        (x, y)
+    };
+    if !common.monitor_uuid.is_empty() {
+        if let Some((index, d)) = displays
+            .iter()
+            .enumerate()
+            .find(|(_, d)| d.uuid == common.monitor_uuid)
+        {
+            let rel_x = common.monitor_rel_left.unwrap_or(common.left - d.left);
+            let rel_y = common.monitor_rel_top.unwrap_or(common.top - d.top);
+            let (x, y) = clamp_into(d, d.left + rel_x, d.top + rel_y);
+            return Some((index, x, y));
+        }
+    }
+    if common.left != -100.0 && common.top != -100.0 {
+        if let Some((index, d)) = displays.iter().enumerate().find(|(_, d)| {
+            common.left >= d.left - 50.0
+                && common.top >= d.top - 50.0
+                && common.left < d.left + d.width
+                && common.top < d.top + d.height
+        }) {
+            let (x, y) = clamp_into(d, common.left, common.top);
+            return Some((index, x, y));
+        }
+    }
+    None
+}
+
+/// 依視窗中心找出所在螢幕索引（保存位置時記錄螢幕用）；
+/// 中心不在任何螢幕時退回包含左上角者。
+pub fn display_index_for_window(
+    displays: &[DisplayRect],
+    left: f64,
+    top: f64,
+    width: f64,
+    height: f64,
+) -> Option<usize> {
+    let (cx, cy) = (left + width / 2.0, top + height / 2.0);
+    displays
+        .iter()
+        .position(|d| cx >= d.left && cx < d.left + d.width && cy >= d.top && cy < d.top + d.height)
+        .or_else(|| {
+            displays.iter().position(|d| {
+                left >= d.left && left < d.left + d.width && top >= d.top && top < d.top + d.height
+            })
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,6 +636,149 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&ClockStyle::GlassWideFlipClock).unwrap(),
             r#""GlassWideFlipClock""#
+        );
+    }
+}
+
+#[cfg(test)]
+mod monitor_restore_tests {
+    use super::*;
+
+    fn displays() -> Vec<DisplayRect> {
+        vec![
+            DisplayRect {
+                uuid: "primary".into(),
+                left: 0.0,
+                top: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            },
+            // 副螢幕在主螢幕右側
+            DisplayRect {
+                uuid: "secondary".into(),
+                left: 1920.0,
+                top: 0.0,
+                width: 2560.0,
+                height: 1440.0,
+            },
+            // 副螢幕在主螢幕左側（負座標）
+            DisplayRect {
+                uuid: "left".into(),
+                left: -1920.0,
+                top: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            },
+        ]
+    }
+
+    #[test]
+    fn restores_to_secondary_by_uuid_and_relative_offset() {
+        let common = CommonSettings {
+            left: 2100.0,
+            top: 100.0,
+            monitor_uuid: "secondary".into(),
+            monitor_rel_left: Some(180.0),
+            monitor_rel_top: Some(100.0),
+            ..CommonSettings::default()
+        };
+        assert_eq!(
+            restore_window_origin(&common, &displays(), 840.0, 333.0),
+            Some((1, 2100.0, 100.0))
+        );
+    }
+
+    #[test]
+    fn restores_negative_coordinate_display() {
+        let common = CommonSettings {
+            left: -1800.0,
+            top: 50.0,
+            monitor_uuid: "left".into(),
+            monitor_rel_left: Some(120.0),
+            monitor_rel_top: Some(50.0),
+            ..CommonSettings::default()
+        };
+        assert_eq!(
+            restore_window_origin(&common, &displays(), 400.0, 300.0),
+            Some((2, -1800.0, 50.0))
+        );
+    }
+
+    #[test]
+    fn follows_display_when_layout_moves() {
+        // 螢幕排列改變：secondary 移到主螢幕下方，仍以相對偏移還原。
+        let mut moved = displays();
+        moved[1].left = 0.0;
+        moved[1].top = 1080.0;
+        let common = CommonSettings {
+            monitor_uuid: "secondary".into(),
+            monitor_rel_left: Some(180.0),
+            monitor_rel_top: Some(100.0),
+            ..CommonSettings::default()
+        };
+        assert_eq!(
+            restore_window_origin(&common, &moved, 840.0, 333.0),
+            Some((1, 180.0, 1180.0))
+        );
+    }
+
+    #[test]
+    fn missing_display_falls_back_to_absolute_then_none() {
+        let mut common = CommonSettings {
+            left: 100.0,
+            top: 100.0,
+            monitor_uuid: "removed".into(),
+            monitor_rel_left: Some(180.0),
+            monitor_rel_top: Some(100.0),
+            ..CommonSettings::default()
+        };
+        // 絕對座標仍在主螢幕 → 用絕對座標
+        assert_eq!(
+            restore_window_origin(&common, &displays(), 400.0, 300.0),
+            Some((0, 100.0, 100.0))
+        );
+        // 絕對座標也不在任何螢幕 → None（呼叫端置中主螢幕）
+        common.left = 9000.0;
+        assert_eq!(
+            restore_window_origin(&common, &displays(), 400.0, 300.0),
+            None
+        );
+    }
+
+    #[test]
+    fn old_config_without_monitor_fields_uses_absolute() {
+        let json = r#"{"left":2100.0,"top":100.0}"#;
+        let common: CommonSettings = serde_json::from_str(json).unwrap();
+        assert!(common.monitor_uuid.is_empty());
+        assert_eq!(
+            restore_window_origin(&common, &displays(), 840.0, 333.0),
+            Some((1, 2100.0, 100.0))
+        );
+    }
+
+    #[test]
+    fn clamps_into_display_after_resolution_shrink() {
+        let common = CommonSettings {
+            monitor_uuid: "secondary".into(),
+            monitor_rel_left: Some(2400.0),
+            monitor_rel_top: Some(1300.0),
+            ..CommonSettings::default()
+        };
+        let (index, x, y) = restore_window_origin(&common, &displays(), 840.0, 333.0).unwrap();
+        assert_eq!(index, 1);
+        assert_eq!(x, 1920.0 + 2560.0 - 840.0);
+        assert_eq!(y, 1440.0 - 333.0);
+    }
+
+    #[test]
+    fn display_index_by_center() {
+        assert_eq!(
+            display_index_for_window(&displays(), 2100.0, 100.0, 840.0, 333.0),
+            Some(1)
+        );
+        assert_eq!(
+            display_index_for_window(&displays(), -1800.0, 50.0, 400.0, 300.0),
+            Some(2)
         );
     }
 }

@@ -6,7 +6,7 @@
 
 > **目前進度：第二階段（Clock 補齊）。** Clock 13 種樣式（原版 8 種 + Sense4Wide、Glass、GlassWide、HyperGlass、HyperGlassWide 五種新增；HyperGlass 底版為平台真玻璃，macOS 26+ NSGlassEffectView，Windows 以 rf-glass（MIT，見 NOTICE.md）擷取+shader overlay 實作、失敗 fallback 自繪 Glass；玻璃效果只由樣式決定，無 Aero 開關，另有 HyperGlass 效果濃度滑桿）、Options 視窗、右鍵選單、
 > 翻頁/天氣動畫與音效、MSN/OpenMeteo/Wttr 三家天氣供應商、置頂/Pin/透明度/縮放/
-> 位置記憶/開機啟動/menu bar 圖示皆已實作；Weather / News / Photos 仍為骨架。
+> 位置記憶（含多螢幕所在螢幕記憶）/開機啟動/menu bar 圖示皆已實作；Weather / News / Photos 仍為骨架。
 > 完整對照、已知差異與未完成清單見 [PARITY.md](PARITY.md)；
 > 介面視覺是否與原版一致待實機目視確認，請勿宣稱已完全一致。
 

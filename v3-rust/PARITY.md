@@ -47,7 +47,7 @@ Extensions/Weather/{MSN,OpenMeteo,Wttr} / WeatherFX；436 檔、129 個 .cs、59
 | 托盤圖示（UseTrayIcon，Win7 前預設；選單含 Widgets 子選單與 Close） | 進行中 | macOS menu bar status item + Widgets 子選單啟動兄弟 widget；左鍵點擊開選單（原版啟動視窗） |
 | 永遠置頂（TopMost） | 完成／待驗證 | NSWindow level 3 |
 | Pin（釘選、不可拖） | 完成／待驗證 | 不可拖 + 所有 Space；層級維持 normal(0)，點選可浮到最上層（2026-12-19 修正，見下） |
-| 透明度（Opacity）、縮放（Scale）、位置記憶（Left/Top） | 完成／待驗證 | 內容座標同步縮放；透明度下限 0.05；位置超出螢幕置中，放大後 origin 夾回螢幕內。Widget size 範圍原版 20%–100%，應使用者要求上限放大為兩倍 200%（20%–200%，下限/預設不變；範圍定義在 htchome-core 共用層） |
+| 透明度（Opacity）、縮放（Scale）、位置記憶（Left/Top） | 完成／待驗證 | 內容座標同步縮放；透明度下限 0.05；位置超出螢幕置中，放大後 origin 夾回螢幕內。多螢幕：保存位置時一併記錄所在螢幕穩定 uuid 與螢幕內相對偏移（common.monitor_uuid/monitor_rel_left/monitor_rel_top，舊設定檔相容），還原時以該螢幕原點+偏移定位並傳入 GPUI WindowOptions.display_id（未指定時 GPUI Windows 預設主螢幕、副螢幕 bounds 被丟棄改用主螢幕 default_bounds，為副螢幕還原失敗根因）；螢幕不存在/解析度變更時 fallback 絕對座標→置中主螢幕並夾回螢幕內。Widget size 範圍原版 20%–100%，應使用者要求上限放大為兩倍 200%（20%–200%，下限/預設不變；範圍定義在 htchome-core 共用層） |
 | 開機啟動（Autostart，Windows 登錄） | 完成／待驗證 | LaunchAgent plist（含 -c 參數），下次登入生效 |
 | 滑鼠進入/離開透明度動畫（MouseEnter/MouseLeave Storyboard） | 進行中 | FlipClock 0.3s 動畫容器；其他樣式直接切換 alpha |
 | 檢查更新（CheckForUpdates / SilentUpdate / UpdateInterval） | 進行中 | 設定可編輯；無更新伺服器，Check now 明說無法檢查 |
@@ -563,3 +563,6 @@ Extensions/Weather/{MSN,OpenMeteo,Wttr} / WeatherFX；436 檔、129 個 .cs、59
   Options 相同的自動展開預報。驗證用
   `HTCHOME_TEST_SCALE=<percent>:<delay>[:<resize_delay>]`
   可重現 render 先於 resize 的競態。
+
+- 滑鼠互動範圍（2026-12-21 使用者要求）：僅時鐘底版+預報列+突出牌面/天氣圖示可互動，透明空白 click-through 到桌面圖示。Windows 以 subclass WM_NCHITTEST 回 HTTRANSPARENT；macOS 以 50ms 輪詢游標動態切換 NSWindow ignoresMouseEvents（按鍵按下中不穿透，避免拖曳中斷）。矩形表見 styles::style_hit_rects（圓角外小三角仍可互動）；天氣動畫 overlay 不佔互動。拖曳/右鍵/hover 僅在底版範圍觸發。
+- 預報列天氣圖示依序淡入（2026-12-21）：欄位 stagger 90ms、單圖示 350ms ease-out，首次顯示與圖示變更（sky_code）觸發，相同圖示刷新不重播。

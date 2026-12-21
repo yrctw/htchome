@@ -43,6 +43,8 @@ type LRESULT = isize;
 type BOOL = i32;
 
 const WM_DESTROY: u32 = 0x0002;
+const WM_NCHITTEST: u32 = 0x0084;
+const HTTRANSPARENT: LRESULT = -1;
 const WM_NCLBUTTONDOWN: u32 = 0x00A1;
 const WM_SYSCOMMAND: u32 = 0x0112;
 const WM_LBUTTONUP: u32 = 0x0202;
@@ -324,6 +326,8 @@ struct WinState {
     pending_drag: Option<(usize, i32, i32)>,
     widget_paths: Vec<std::path::PathBuf>,
     alpha: f32,
+    hit_rects: Vec<crate::styles::HitRect>,
+    hit_design_w: f32,
 }
 
 static STATE: Mutex<WinState> = Mutex::new(WinState {
@@ -341,6 +345,8 @@ static STATE: Mutex<WinState> = Mutex::new(WinState {
     pending_drag: None,
     widget_paths: Vec::new(),
     alpha: 1.0,
+    hit_rects: Vec::new(),
+    hit_design_w: 0.0,
 });
 
 fn lock() -> std::sync::MutexGuard<'static, WinState> {
@@ -521,6 +527,37 @@ unsafe extern "system" fn subclass_proc(
     _id: usize,
     _ref_data: usize,
 ) -> LRESULT {
+    // 滑鼠互動範圍限底版+預報列：透明空白處回
+    // HTTRANSPARENT，點擊穿透到桌面圖示/下層視窗。
+    // lparam 為螢幕座標；以視窗實際寬/設計寬換算
+    // （含 Widget Size 與 DPI），與 macOS 輪詢同一矩形表。
+    if msg == WM_NCHITTEST {
+        let (rects, design_w) = {
+            let state = lock();
+            (state.hit_rects.clone(), state.hit_design_w)
+        };
+        if !rects.is_empty() && design_w > 0.0 {
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            // SAFETY: hwnd 為主視窗，rect 為有效輸出指標。
+            if unsafe { GetWindowRect(hwnd, &mut rect) } != 0 {
+                let screen_x = (lparam & 0xFFFF) as i16 as i32;
+                let screen_y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let scale = (rect.right - rect.left) as f32 / design_w;
+                if scale > 0.0 {
+                    let local_x = (screen_x - rect.left) as f32 / scale;
+                    let local_y = (screen_y - rect.top) as f32 / scale;
+                    if !crate::styles::point_in_hit_rects(&rects, local_x, local_y) {
+                        return HTTRANSPARENT;
+                    }
+                }
+            }
+        }
+    }
     // Pin 時攔截標題列拖曳與系統選單移動/縮放（原版僅禁止拖曳）。
     if lock().pinned {
         if msg == WM_NCLBUTTONDOWN && wparam == HTCAPTION {
@@ -558,6 +595,9 @@ pub fn apply_main_window_behavior(
         state.main_hwnd = hwnd as usize;
         state.settings = Some(settings.clone());
         state.pinned = settings.common.pin;
+        let (rects, (design_w, _)) = super::hit_rects_for(settings);
+        state.hit_rects = rects;
+        state.hit_design_w = design_w;
         if state.subclassed != hwnd as usize {
             state.subclassed = hwnd as usize;
             drop(state);

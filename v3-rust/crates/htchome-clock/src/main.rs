@@ -34,7 +34,10 @@ use gpui::{
 };
 use gpui_platform::application;
 use htchome_core::providers::provider_by_name;
-use htchome_core::settings::{ClockSettings, ClockStyle, clamp_scale, display_location_name};
+use htchome_core::settings::{
+    ClockSettings, ClockStyle, DisplayRect, clamp_scale, display_index_for_window,
+    display_location_name, restore_window_origin,
+};
 use htchome_core::weather::{LocationData, WeatherData};
 use htchome_ui::{Assets, embedded_fonts};
 
@@ -378,15 +381,18 @@ impl FlipClockView {
                                 cx.open_url(url);
                             }
                         }))
-                        .child(
-                            img(SharedString::from(format!(
-                                "weather/weather_{}.png",
-                                day.sky_code
-                            )))
-                            .w(px(50.0 * scale))
-                            .h(px(50.0 * scale))
-                            .mt(px(-4.0 * scale)),
-                        )
+                        .child(animation::forecast_icon_fade(
+                            div().mt(px(-4.0 * scale)).child(
+                                img(SharedString::from(format!(
+                                    "weather/weather_{}.png",
+                                    day.sky_code
+                                )))
+                                .w(px(50.0 * scale))
+                                .h(px(50.0 * scale)),
+                            ),
+                            slot,
+                            day.sky_code,
+                        ))
                         .child(
                             div()
                                 .text_size(px(12.0 * scale))
@@ -881,55 +887,92 @@ impl Render for FlipClockView {
 
 /// 拖曳結束/關閉時記憶位置（原版 WindowMouseLeftButtonUp 存 Left/Top）。
 pub(crate) fn save_window_position(shared: &Entity<SharedState>, window: &Window, cx: &mut App) {
-    let origin = window.bounds().origin;
+    let bounds = window.bounds();
+    let origin = bounds.origin;
+    // 一併記錄所在螢幕（穩定 uuid + 螢幕內相對偏移），供下次啟動
+    // 還原到同一螢幕；只存絕對座標時 GPUI Windows 開窗預設主螢幕，
+    // bounds 中心不在主螢幕會被改用主螢幕 default_bounds（見
+    // htchome_core::settings::restore_window_origin 說明）。
+    let displays = cx.displays();
+    let rects: Vec<DisplayRect> = displays
+        .iter()
+        .map(|display| {
+            let b = display.bounds();
+            DisplayRect {
+                uuid: display
+                    .uuid()
+                    .map(|uuid| uuid.to_string())
+                    .unwrap_or_default(),
+                left: b.origin.x.as_f32() as f64,
+                top: b.origin.y.as_f32() as f64,
+                width: b.size.width.as_f32() as f64,
+                height: b.size.height.as_f32() as f64,
+            }
+        })
+        .collect();
+    let monitor = display_index_for_window(
+        &rects,
+        origin.x.as_f32() as f64,
+        origin.y.as_f32() as f64,
+        bounds.size.width.as_f32() as f64,
+        bounds.size.height.as_f32() as f64,
+    )
+    .map(|index| rects[index].clone());
     shared.update(cx, |state, _| {
         state.settings.common.left = origin.x.as_f32() as f64;
         state.settings.common.top = origin.y.as_f32() as f64;
+        if let Some(monitor) = monitor {
+            if !monitor.uuid.is_empty() {
+                state.settings.common.monitor_rel_left =
+                    Some(origin.x.as_f32() as f64 - monitor.left);
+                state.settings.common.monitor_rel_top =
+                    Some(origin.y.as_f32() as f64 - monitor.top);
+                state.settings.common.monitor_uuid = monitor.uuid;
+            }
+        }
         let _ = state.save();
     });
 }
 
-/// 主視窗初始位置：已記憶位置優先，-100（未設定）或超出所有螢幕時置中。
-fn main_window_bounds(settings: &ClockSettings, cx: &App) -> Bounds<gpui::Pixels> {
+/// 主視窗初始位置與所在螢幕：已記憶螢幕/位置優先，
+/// 螢幕不存在或座標超出所有螢幕時置中主螢幕。
+/// 必須回傳 DisplayId 並傳入 WindowOptions.display_id——
+/// GPUI Windows 未指定 display 時預設主螢幕，副螢幕 bounds
+/// 會被丟棄改用主螢幕 default_bounds（多螢幕還原失敗根因）。
+fn main_window_bounds(
+    settings: &ClockSettings,
+    cx: &App,
+) -> (Bounds<gpui::Pixels>, Option<gpui::DisplayId>) {
     let window_size = style_window_size(settings);
-    let left = settings.common.left;
-    let top = settings.common.top;
-    if left != -100.0 && top != -100.0 {
-        let origin = point(px(left as f32), px(top as f32));
-        let on_screen = cx.displays().iter().any(|display| {
-            let bounds = display.bounds();
-            origin.x >= bounds.origin.x - px(50.0)
-                && origin.y >= bounds.origin.y - px(50.0)
-                && origin.x < bounds.origin.x + bounds.size.width
-                && origin.y < bounds.origin.y + bounds.size.height
-        });
-        if on_screen {
-            // Widget size 上限放大後（200%），視窗可能超出螢幕右/下緣；
-            // 若視窗放得進該螢幕，將 origin 夾回螢幕內避免拖不回來。
-            let mut origin = origin;
-            if let Some(display) = cx.displays().iter().find(|display| {
-                let b = display.bounds();
-                origin.x >= b.origin.x - px(50.0)
-                    && origin.y >= b.origin.y - px(50.0)
-                    && origin.x < b.origin.x + b.size.width
-                    && origin.y < b.origin.y + b.size.height
-            }) {
-                let b = display.bounds();
-                if window_size.width <= b.size.width {
-                    origin.x = origin
-                        .x
-                        .clamp(b.origin.x, b.origin.x + b.size.width - window_size.width);
-                }
-                if window_size.height <= b.size.height {
-                    origin.y = origin
-                        .y
-                        .clamp(b.origin.y, b.origin.y + b.size.height - window_size.height);
-                }
+    let displays = cx.displays();
+    let rects: Vec<DisplayRect> = displays
+        .iter()
+        .map(|display| {
+            let b = display.bounds();
+            DisplayRect {
+                uuid: display
+                    .uuid()
+                    .map(|uuid| uuid.to_string())
+                    .unwrap_or_default(),
+                left: b.origin.x.as_f32() as f64,
+                top: b.origin.y.as_f32() as f64,
+                width: b.size.width.as_f32() as f64,
+                height: b.size.height.as_f32() as f64,
             }
-            return Bounds::new(origin, window_size);
-        }
+        })
+        .collect();
+    if let Some((index, x, y)) = restore_window_origin(
+        &settings.common,
+        &rects,
+        window_size.width.as_f32() as f64,
+        window_size.height.as_f32() as f64,
+    ) {
+        return (
+            Bounds::new(point(px(x as f32), px(y as f32)), window_size),
+            Some(displays[index].id()),
+        );
     }
-    Bounds::centered(None, window_size, cx)
+    (Bounds::centered(None, window_size, cx), None)
 }
 
 /// 主視窗 root view 包裝：open_window 的 root 型別固定，
@@ -956,12 +999,13 @@ impl Render for ClockRootView {
 /// open_window 為非同步 Task，完成後才把 handle 寫回 SharedState 並套用行為。
 pub fn open_main_window(shared: &Entity<SharedState>, cx: &mut App) {
     let settings = shared.read(cx).settings.clone();
-    let bounds = main_window_bounds(&settings, cx);
+    let (bounds, display_id) = main_window_bounds(&settings, cx);
     let shared_for_view = shared.clone();
     let style = settings.style;
     let task = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
             titlebar: Some(TitlebarOptions {
                 title: Some("HTC Home Clock".into()),
                 appears_transparent: true,
@@ -1004,6 +1048,31 @@ pub fn open_main_window(shared: &Entity<SharedState>, cx: &mut App) {
                 shared.update(cx, |state, _| {
                     state.main_window = Some(any_handle);
                 });
+                // 滑鼠互動範圍限底版+預報列：macOS 以 50ms
+                // 輪詢游標位置動態切換 ignoresMouseEvents
+                // （Windows 走 WM_NCHITTEST，無需輪詢；
+                // update_click_through 在 Windows 為 no-op）。
+                // 視窗關閉後 update 失敗即結束迴圈。
+                let shared_poll = shared.clone();
+                cx.spawn(async move |cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(50))
+                            .await;
+                        let alive = cx.update(|cx| {
+                            let settings = shared_poll.read(cx).settings.clone();
+                            any_handle
+                                .update(cx, |_, window, _| {
+                                    crate::platform::update_click_through(window, &settings);
+                                })
+                                .is_ok()
+                        });
+                        if !alive {
+                            break;
+                        }
+                    }
+                })
+                .detach();
                 let settings = shared.read(cx).settings.clone();
                 let _ = any_handle.update(cx, |_, window, _| {
                     // FlipClock 透明度由動畫容器處理，避免與 NSWindow alpha 疊加。

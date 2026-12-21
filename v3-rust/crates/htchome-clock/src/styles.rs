@@ -169,6 +169,82 @@ pub fn style_window_size(style: ClockStyle, show_forecast: bool) -> (f32, f32) {
     }
 }
 
+/// 滑鼠可互動範圍（設計座標矩形 x/y/w/h，視窗座標系）：
+/// 僅時鐘底版 + 預報列 + 突出底版的牌面/天氣圖示，
+/// 透明空白處 click-through 到桌面圖示（Windows
+/// WM_NCHITTEST 回 HTTRANSPARENT；macOS 動態
+/// ignoresMouseEvents，見 platform）。矩形取底版/玻璃
+/// 外框的聯集（圓角外小三角仍可互動，影響可忽略），
+/// 天氣動畫 overlay 不佔互動（雨刷/粒子屬裝飾）。
+pub type HitRect = (f32, f32, f32, f32);
+
+pub fn style_hit_rects(style: ClockStyle, show_forecast: bool) -> Vec<HitRect> {
+    match style {
+        // 內容 300 寬置中（x100..400），底版 y15..200，
+        // 預報列 y200..276。
+        ClockStyle::FlipClock => {
+            let mut rects = vec![(100.0, 0.0, 300.0, 200.0)];
+            if show_forecast {
+                rects.push((100.0, 200.0, 300.0, 76.0));
+            }
+            rects
+        }
+        // 玻璃 90,15,320,195；預報玻璃 82,200,334,112。
+        ClockStyle::ModernFlipClock => {
+            let mut rects = vec![(90.0, 15.0, 320.0, 195.0)];
+            if show_forecast {
+                rects.push((82.0, 200.0, 334.0, 112.0));
+            }
+            rects
+        }
+        // 主面板 7,40,486,129 + 牌面突出至頂；預報玻璃
+        // y189..261（收合時預報不顯示，該區透明穿透）。
+        ClockStyle::WideFlipClock => {
+            let mut rects = vec![(0.0, 0.0, 500.0, 175.0)];
+            if show_forecast {
+                rects.push((0.0, 189.0, 500.0, 72.0));
+            }
+            rects
+        }
+        // 牌面+資訊列 x12..388 y0..284；預報列 12,288,376,74。
+        ClockStyle::Sense4FlipClock
+        | ClockStyle::GlassFlipClock
+        | ClockStyle::HyperGlassFlipClock => {
+            let mut rects = vec![(12.0, 0.0, 376.0, 284.0)];
+            if show_forecast {
+                rects.push((12.0, 288.0, 376.0, 74.0));
+            }
+            rects
+        }
+        // 內容右移 PAD_X：牌面+面板 (54,0,726,215)，
+        // 天氣圖示盒突出面板右緣 (623,4,192,192)，
+        // 預報列 (54,227,726,74)。左/右/下透明留空穿透。
+        ClockStyle::Sense4WideFlipClock
+        | ClockStyle::GlassWideFlipClock
+        | ClockStyle::HyperGlassWideFlipClock => {
+            let mut rects = vec![
+                (SENSE4_WIDE_PAD_X + 6.0, 0.0, 726.0, 215.0),
+                (SENSE4_WIDE_PAD_X + 575.0, 4.0, 192.0, 192.0),
+            ];
+            if show_forecast {
+                rects.push((SENSE4_WIDE_PAD_X + 6.0, 227.0, 726.0, 74.0));
+            }
+            rects
+        }
+        ClockStyle::FlipClockNoWeather => vec![(0.0, 20.0, 300.0, 120.0)],
+        ClockStyle::AnalogClockBig => vec![(15.0, 15.0, 270.0, 270.0)],
+        ClockStyle::AnalogClockSmall => vec![(11.0, 11.0, 198.0, 198.0)],
+        ClockStyle::DualClock => vec![(30.0, 5.0, 362.0, 160.0)],
+    }
+}
+
+/// 設計座標點是否落在可互動矩形聯集內。
+pub fn point_in_hit_rects(rects: &[HitRect], x: f32, y: f32) -> bool {
+    rects
+        .iter()
+        .any(|&(rx, ry, rw, rh)| x >= rx && x < rx + rw && y >= ry && y < ry + rh)
+}
+
 /// 是否為需要天氣資料的樣式（原版 App.xaml.cs 僅這幾種建立 WpManager）。
 fn style_uses_weather(style: ClockStyle) -> bool {
     matches!(
@@ -1615,18 +1691,25 @@ impl StyledClockView {
             .collect()
     }
 
-    fn forecast_icon(&self, sky_code: i32, size_px: f32) -> Div {
+    fn forecast_icon(&self, index: usize, sky_code: i32, size_px: f32) -> gpui::AnyElement {
         let scale = self.scale();
         let px = move |v: f32| gpui::px(v * scale);
         if sky_code == 0 {
-            div().w(px(size_px)).h(px(size_px))
+            div().w(px(size_px)).h(px(size_px)).into_any_element()
         } else {
-            div().child(
-                img(SharedString::from(format!(
-                    "weather/weather_{sky_code}.png"
-                )))
-                .w(px(size_px))
-                .h(px(size_px)),
+            // 預報圖示依序淡入（欄位順序 stagger，圖示變更
+            // 時以 sky_code 為動畫 id 重新觸發；見
+            // animation::forecast_icon_fade）。
+            crate::animation::forecast_icon_fade(
+                div().child(
+                    img(SharedString::from(format!(
+                        "weather/weather_{sky_code}.png"
+                    )))
+                    .w(px(size_px))
+                    .h(px(size_px)),
+                ),
+                index,
+                sky_code,
             )
         }
     }
@@ -1669,7 +1752,7 @@ impl StyledClockView {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .child(self.forecast_icon(sky_code, 56.0))
+                    .child(self.forecast_icon(index, sky_code, 56.0))
                     .child(
                         div()
                             .flex()
@@ -1735,7 +1818,7 @@ impl StyledClockView {
                         div()
                             .flex()
                             .items_center()
-                            .child(self.forecast_icon(sky_code, 48.0))
+                            .child(self.forecast_icon(index, sky_code, 48.0))
                             .child(
                                 div()
                                     .flex()
@@ -1802,7 +1885,11 @@ impl StyledClockView {
                             .text_color(rgb(0xd3d3d3))
                             .child(label),
                     )
-                    .child(div().mt(px(-3.0)).child(self.forecast_icon(sky_code, 42.0)))
+                    .child(
+                        div()
+                            .mt(px(-3.0))
+                            .child(self.forecast_icon(index, sky_code, 42.0)),
+                    )
                     .child(
                         div()
                             .mt(px(-6.0))
@@ -3297,6 +3384,50 @@ mod tests {
                 <= StyledClockView::SENSE4_WIDE_TEMP_TOP + StyledClockView::SENSE4_WIDE_HL_MT
         );
         assert!(StyledClockView::SENSE4_WIDE_DETAIL_RIGHT < 575.0);
+    }
+
+    #[test]
+    fn hit_rects_exclude_transparent_blank() {
+        // FlipClock 左右空白穿透、底版/預報可互動。
+        let rects = style_hit_rects(ClockStyle::FlipClock, true);
+        assert!(!point_in_hit_rects(&rects, 50.0, 100.0));
+        assert!(point_in_hit_rects(&rects, 250.0, 100.0));
+        assert!(point_in_hit_rects(&rects, 250.0, 240.0));
+        // 收合預報時預報區穿透。
+        let rects = style_hit_rects(ClockStyle::FlipClock, false);
+        assert!(!point_in_hit_rects(&rects, 250.0, 240.0));
+        // Sense4Wide 左/右/下留空穿透，圖示突出部可互動。
+        let rects = style_hit_rects(ClockStyle::Sense4WideFlipClock, true);
+        assert!(!point_in_hit_rects(&rects, 10.0, 100.0));
+        assert!(!point_in_hit_rects(&rects, 400.0, 330.0));
+        assert!(point_in_hit_rects(&rects, 800.0, 100.0));
+        assert!(point_in_hit_rects(&rects, 400.0, 260.0));
+        // 全部樣式矩形落在視窗範圍內。
+        for style in [
+            ClockStyle::FlipClock,
+            ClockStyle::ModernFlipClock,
+            ClockStyle::WideFlipClock,
+            ClockStyle::Sense4FlipClock,
+            ClockStyle::Sense4WideFlipClock,
+            ClockStyle::GlassFlipClock,
+            ClockStyle::GlassWideFlipClock,
+            ClockStyle::HyperGlassFlipClock,
+            ClockStyle::HyperGlassWideFlipClock,
+            ClockStyle::FlipClockNoWeather,
+            ClockStyle::AnalogClockBig,
+            ClockStyle::AnalogClockSmall,
+            ClockStyle::DualClock,
+        ] {
+            for forecast in [false, true] {
+                let (w, h) = style_window_size(style, forecast);
+                for (x, y, rw, rh) in style_hit_rects(style, forecast) {
+                    assert!(
+                        x >= 0.0 && y >= 0.0 && x + rw <= w && y + rh <= h,
+                        "{style:?} forecast={forecast} rect=({x},{y},{rw},{rh}) window=({w},{h})"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
