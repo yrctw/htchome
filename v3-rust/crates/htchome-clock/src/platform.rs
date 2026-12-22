@@ -525,6 +525,69 @@ pub fn window_level(settings: &ClockSettings) -> i64 {
     if settings.common.top_most { 3 } else { 0 }
 }
 
+/// NSWindowCollectionBehavior：Pin/TopMost 時 CanJoinAllSpaces(1<<0)
+/// 加 Stationary(1<<4) 與 IgnoresCycle(1<<6)，跟隨一般桌面 Space、
+/// Space 切換時不滑動、不進 Cmd+Tab 循環。
+/// 刻意不含 FullScreenAuxiliary(1<<8)：該旗標允許視窗出現在其他
+/// app 的全螢幕 Space 內，會蓋住全螢幕播放的影片（使用者
+/// 2026-12-22 回報，pin=true/top_most=false）。但實測移除後仍
+/// 蓋住 Brave/YouTube 全螢幕：CanJoinAllSpaces 本身即跟進全螢幕
+/// Space，單靠 collection behavior 無法「跟隨一般 Space 但不進
+/// 全螢幕 Space」。故保留 CanJoinAllSpaces，另以
+/// [`other_app_fullscreen_covers`] 偵測其他 app 全螢幕視窗，
+/// 期間主視窗 orderOut、退出後恢復（macos::update_click_through
+/// 的 50ms 輪詢內節流檢查）。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn collection_behavior(settings: &ClockSettings) -> u64 {
+    if settings.common.top_most || settings.common.pin {
+        (1 << 0) | (1 << 4) | (1 << 6)
+    } else {
+        0
+    }
+}
+
+/// 螢幕/視窗矩形（CG 座標，左上原點）：(x, y, width, height)。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub type RectF = (f64, f64, f64, f64);
+
+/// CGWindowList 視窗摘要：(owner_pid, layer, alpha, bounds)。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub type WindowSummary = (i64, i64, f64, RectF);
+
+/// 是否有其他 app 的全螢幕視窗覆蓋時鐘所在螢幕。
+///
+/// 判定（2026-12-22 於使用者 Mac 實測 CGWindowList 資料校準）：
+/// layer=0（Dock 為 layer 20 且 bounds 為全螢幕尺寸，必須排除；
+/// 桌面/背景圖片為負 layer）、alpha>0、bounds 與某螢幕 frame
+/// 幾乎相等（容差 2/4pt），且包含時鐘中心（其他螢幕全螢幕
+/// 不隱藏本螢幕時鐘）。一般最大化視窗只填 visibleFrame
+/// （高 1350/1440、y=30），不誤判；自家視窗（設定頁等）排除。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn other_app_fullscreen_covers(
+    windows: &[WindowSummary],
+    own_pid: i64,
+    clock_center: (f64, f64),
+    screens: &[RectF],
+) -> bool {
+    windows.iter().any(|&(pid, layer, alpha, bounds)| {
+        if pid == own_pid || layer != 0 || alpha <= 0.01 {
+            return false;
+        }
+        let (x, y, w, h) = bounds;
+        let contains_center = clock_center.0 >= x
+            && clock_center.0 <= x + w
+            && clock_center.1 >= y
+            && clock_center.1 <= y + h;
+        contains_center
+            && screens.iter().any(|&(sx, sy, sw, sh)| {
+                (x - sx).abs() <= 2.0
+                    && (y - sy).abs() <= 2.0
+                    && (w - sw).abs() <= 4.0
+                    && (h - sh).abs() <= 4.0
+            })
+    })
+}
+
 /// 點選主視窗時啟動 app 並把視窗帶到最前面（同層級視窗之首）。
 /// Accessory（隱藏 Dock）app 點選視窗時系統不一定啟動 app，
 /// 故主動 activate + makeKeyAndOrderFront；TopMost 時 level=3
@@ -1021,8 +1084,8 @@ mod macos {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     use super::{
-        DemoKind, TrayCommand, effective_opacity, find_sibling_widgets, push_tray_command,
-        style_has_weather, window_level,
+        DemoKind, RectF, TrayCommand, WindowSummary, effective_opacity, find_sibling_widgets,
+        other_app_fullscreen_covers, push_tray_command, style_has_weather, window_level,
     };
     use crate::menu::{ContextMenuCommand, push_context_command};
 
@@ -1195,13 +1258,9 @@ mod macos {
         let Some(ns_window) = ns_window(window) else {
             return;
         };
-        // NSWindowCollectionBehavior: CanJoinAllSpaces=1<<0, Stationary=1<<4,
-        // IgnoresCycle=1<<6, FullScreenAuxiliary=1<<8。
-        let behavior: u64 = if settings.common.top_most || settings.common.pin {
-            (1 << 0) | (1 << 4) | (1 << 6) | (1 << 8)
-        } else {
-            0
-        };
+        // 不含 FullScreenAuxiliary，避免蓋住全螢幕影片，見
+        // super::collection_behavior 說明。
+        let behavior: u64 = super::collection_behavior(settings);
         // SAFETY: ns_window 為有效 NSWindow，主執行緒呼叫；參數型別與
         // AppKit 方法簽章相符（NSInteger/NSUInteger/CGFloat/BOOL）。
         unsafe {
@@ -1245,6 +1304,208 @@ mod macos {
         }
     }
 
+    // 全螢幕偵測狀態（主執行緒 thread_local）：隱藏中旗標、
+    // 上次檢查時間（50ms 輪詢內節流至 200ms）、連續未偵測次數
+    // （恢復前需連續 2 次，避免退出全螢幕動畫中途 bounds 已非
+    // 全螢幕時時鐘提早浮現在縮小中的影片上）。
+    thread_local! {
+        static FULLSCREEN_HIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static FULLSCREEN_LAST_CHECK: std::cell::Cell<Option<std::time::Instant>> =
+            const { std::cell::Cell::new(None) };
+        static FULLSCREEN_CLEAR_STREAK: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    }
+
+    /// 其他 app 全螢幕覆蓋時鐘螢幕期間 orderOut 主視窗，退出後
+    /// orderFrontRegardless 恢復（位置不變；計時/天氣更新不受
+    /// 影響，GPUI 迴圈照常）。回傳 true 表示目前隱藏中，
+    /// 呼叫端應略過 click-through 處理。
+    fn update_fullscreen_visibility(ns_window: *mut AnyObject) -> bool {
+        let now = std::time::Instant::now();
+        let due = FULLSCREEN_LAST_CHECK.with(|last| match last.get() {
+            Some(at) if now.duration_since(at) < std::time::Duration::from_millis(200) => false,
+            _ => {
+                last.set(Some(now));
+                true
+            }
+        });
+        if !due {
+            return FULLSCREEN_HIDDEN.with(|hidden| hidden.get());
+        }
+        // SAFETY: 主執行緒 AppKit 呼叫；ns_window 有效。
+        let (clock_center, screens) = unsafe {
+            let frame: objc2_foundation::NSRect = msg_send![ns_window, frame];
+            let screens_array: *mut AnyObject = msg_send![class!(NSScreen), screens];
+            let count: usize = msg_send![screens_array, count];
+            let mut frames: Vec<objc2_foundation::NSRect> = Vec::new();
+            for i in 0..count {
+                let screen: *mut AnyObject = msg_send![screens_array, objectAtIndex: i];
+                let screen_frame: objc2_foundation::NSRect = msg_send![screen, frame];
+                frames.push(screen_frame);
+            }
+            // AppKit 座標左下原點（主螢幕 origin 0,0），CG 座標
+            // 左上原點：cg_y = 主螢幕高 - (y + height)。
+            let main_height = frames.first().map_or(0.0, |f| f.size.height);
+            let screens: Vec<RectF> = frames
+                .iter()
+                .map(|f| {
+                    (
+                        f.origin.x,
+                        main_height - (f.origin.y + f.size.height),
+                        f.size.width,
+                        f.size.height,
+                    )
+                })
+                .collect();
+            let center = (
+                frame.origin.x + frame.size.width / 2.0,
+                main_height - (frame.origin.y + frame.size.height / 2.0),
+            );
+            (center, screens)
+        };
+        let windows = onscreen_window_summaries();
+        let covers = other_app_fullscreen_covers(
+            &windows,
+            i64::from(std::process::id()),
+            clock_center,
+            &screens,
+        );
+        if covers {
+            FULLSCREEN_CLEAR_STREAK.with(|streak| streak.set(0));
+            if !FULLSCREEN_HIDDEN.with(|hidden| hidden.replace(true)) {
+                // SAFETY: 主執行緒；orderOut: 為 NSWindow 公開 API。
+                unsafe {
+                    let _: () = msg_send![ns_window, orderOut: ptr::null_mut::<AnyObject>()];
+                }
+            }
+            true
+        } else if FULLSCREEN_HIDDEN.with(|hidden| hidden.get()) {
+            let streak = FULLSCREEN_CLEAR_STREAK.with(|streak| {
+                let next = streak.get().saturating_add(1);
+                streak.set(next);
+                next
+            });
+            if streak >= 2 {
+                FULLSCREEN_HIDDEN.with(|hidden| hidden.set(false));
+                FULLSCREEN_CLEAR_STREAK.with(|streak| streak.set(0));
+                // SAFETY: 主執行緒；orderFrontRegardless 為
+                // NSWindow 公開 API，Accessory app 未啟動時也能
+                // 把視窗帶回畫面（不搶 key focus）。
+                unsafe {
+                    let _: () = msg_send![ns_window, orderFrontRegardless];
+                }
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        }
+    }
+
+    /// CGWindowListCopyWindowInfo 摘要（onscreen、排除桌面元素）。
+    /// 只讀 pid/layer/alpha/bounds，不需螢幕錄製權限（視窗標題
+    /// 才需要，本函式不讀）。
+    fn onscreen_window_summaries() -> Vec<WindowSummary> {
+        use std::ffi::c_void;
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> *const c_void;
+        }
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            fn CFArrayGetCount(array: *const c_void) -> isize;
+            fn CFArrayGetValueAtIndex(array: *const c_void, index: isize) -> *const c_void;
+            fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
+            fn CFStringCreateWithCString(
+                alloc: *const c_void,
+                c_str: *const std::ffi::c_char,
+                encoding: u32,
+            ) -> *const c_void;
+            fn CFNumberGetValue(
+                number: *const c_void,
+                number_type: isize,
+                value: *mut c_void,
+            ) -> bool;
+            fn CFRelease(cf: *const c_void);
+        }
+        const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+        const K_CF_NUMBER_SINT64: isize = 4;
+        const K_CF_NUMBER_DOUBLE: isize = 13;
+        // kCGWindowListOptionOnScreenOnly | ExcludeDesktopElements
+        const OPTIONS: u32 = (1 << 0) | (1 << 4);
+        // SAFETY: CoreGraphics/CoreFoundation 公開 C API；回傳的
+        // CFArray 依 Create Rule 釋放，字典值為 borrowed 不釋放，
+        // 自建 CFString key 用後釋放。型別檢查：值為 null 時
+        // 回傳預設值（pid/layer -1、alpha/bounds 0），判定函式
+        // 會排除。
+        unsafe {
+            let make_key = |name: &str| {
+                let c_name = CString::new(name).unwrap_or_default();
+                CFStringCreateWithCString(ptr::null(), c_name.as_ptr(), K_CF_STRING_ENCODING_UTF8)
+            };
+            let key_pid = make_key("kCGWindowOwnerPID");
+            let key_layer = make_key("kCGWindowLayer");
+            let key_alpha = make_key("kCGWindowAlpha");
+            let key_bounds = make_key("kCGWindowBounds");
+            let key_x = make_key("X");
+            let key_y = make_key("Y");
+            let key_width = make_key("Width");
+            let key_height = make_key("Height");
+            let get_i64 = |dict: *const c_void, key: *const c_void| -> i64 {
+                let value = CFDictionaryGetValue(dict, key);
+                let mut out: i64 = -1;
+                if !value.is_null() {
+                    CFNumberGetValue(value, K_CF_NUMBER_SINT64, (&raw mut out).cast::<c_void>());
+                }
+                out
+            };
+            let get_f64 = |dict: *const c_void, key: *const c_void| -> f64 {
+                let value = CFDictionaryGetValue(dict, key);
+                let mut out: f64 = 0.0;
+                if !value.is_null() {
+                    CFNumberGetValue(value, K_CF_NUMBER_DOUBLE, (&raw mut out).cast::<c_void>());
+                }
+                out
+            };
+            let list = CGWindowListCopyWindowInfo(OPTIONS, 0);
+            let mut summaries = Vec::new();
+            if !list.is_null() {
+                for index in 0..CFArrayGetCount(list) {
+                    let dict = CFArrayGetValueAtIndex(list, index);
+                    if dict.is_null() {
+                        continue;
+                    }
+                    let bounds_dict = CFDictionaryGetValue(dict, key_bounds);
+                    let bounds: RectF = if bounds_dict.is_null() {
+                        (0.0, 0.0, 0.0, 0.0)
+                    } else {
+                        (
+                            get_f64(bounds_dict, key_x),
+                            get_f64(bounds_dict, key_y),
+                            get_f64(bounds_dict, key_width),
+                            get_f64(bounds_dict, key_height),
+                        )
+                    };
+                    summaries.push((
+                        get_i64(dict, key_pid),
+                        get_i64(dict, key_layer),
+                        get_f64(dict, key_alpha),
+                        bounds,
+                    ));
+                }
+                CFRelease(list);
+            }
+            for key in [
+                key_pid, key_layer, key_alpha, key_bounds, key_x, key_y, key_width, key_height,
+            ] {
+                if !key.is_null() {
+                    CFRelease(key);
+                }
+            }
+            summaries
+        }
+    }
+
     pub fn update_click_through(window: &Window, settings: &ClockSettings) {
         if MainThreadMarker::new().is_none() {
             return;
@@ -1252,6 +1513,11 @@ mod macos {
         let Some(ns_window) = ns_window(window) else {
             return;
         };
+        // 其他 app 全螢幕期間隱藏主視窗（CanJoinAllSpaces 會跟進
+        // 全螢幕 Space，見 super::collection_behavior 說明）。
+        if update_fullscreen_visibility(ns_window) {
+            return;
+        }
         let (rects, (design_w, _design_h)) = super::hit_rects_for(settings);
         // SAFETY: 主執行緒 AppKit 呼叫；NSEvent 類別方法
         // mouseLocation（螢幕座標、左下原點）與
@@ -1794,6 +2060,83 @@ mod tests {
         settings.common.opacity = 0.0;
         assert_eq!(effective_opacity(&settings, false), 0.05);
         assert_eq!(effective_opacity(&settings, true), 1.0);
+    }
+
+    #[test]
+    fn collection_behavior_never_enters_fullscreen_space() {
+        // FullScreenAuxiliary(1<<8) 會讓時鐘蓋住其他 app 的
+        // 全螢幕影片，任何 Pin/TopMost 組合都不得含此旗標；
+        // Pin/TopMost 仍跟隨一般桌面 Space。
+        const FULL_SCREEN_AUXILIARY: u64 = 1 << 8;
+        const ALL_SPACES_STATIONARY_IGNORES_CYCLE: u64 = (1 << 0) | (1 << 4) | (1 << 6);
+        let mut settings = ClockSettings::default();
+        assert_eq!(collection_behavior(&settings), 0);
+        settings.common.pin = true;
+        assert_eq!(
+            collection_behavior(&settings),
+            ALL_SPACES_STATIONARY_IGNORES_CYCLE
+        );
+        assert_eq!(collection_behavior(&settings) & FULL_SCREEN_AUXILIARY, 0);
+        settings.common.pin = false;
+        settings.common.top_most = true;
+        assert_eq!(
+            collection_behavior(&settings),
+            ALL_SPACES_STATIONARY_IGNORES_CYCLE
+        );
+        assert_eq!(collection_behavior(&settings) & FULL_SCREEN_AUXILIARY, 0);
+    }
+
+    #[test]
+    fn fullscreen_detection_covers_only_other_app_fullscreen() {
+        // 2026-12-22 使用者 Mac 實測值：螢幕 3440x1440、
+        // visibleFrame 高 1350（CG y=30）、Dock layer 20 全螢幕
+        // bounds、時鐘中心約 (1690, 162)。
+        let screens = [(0.0, 0.0, 3440.0, 1440.0)];
+        let center = (1690.0, 162.0);
+        let own_pid = 24946;
+        // Brave/YouTube 全螢幕：layer 0、bounds = 螢幕 frame。
+        assert!(other_app_fullscreen_covers(
+            &[(2124, 0, 1.0, (0.0, 0.0, 3440.0, 1440.0))],
+            own_pid,
+            center,
+            &screens,
+        ));
+        // 一般最大化（visibleFrame）不誤判。
+        assert!(!other_app_fullscreen_covers(
+            &[(2124, 0, 1.0, (0.0, 30.0, 3440.0, 1350.0))],
+            own_pid,
+            center,
+            &screens,
+        ));
+        // Dock layer 20 全螢幕 bounds 不誤判。
+        assert!(!other_app_fullscreen_covers(
+            &[(1255, 20, 1.0, (0.0, 0.0, 3440.0, 1440.0))],
+            own_pid,
+            center,
+            &screens,
+        ));
+        // 自家視窗不觸發。
+        assert!(!other_app_fullscreen_covers(
+            &[(own_pid, 0, 1.0, (0.0, 0.0, 3440.0, 1440.0))],
+            own_pid,
+            center,
+            &screens,
+        ));
+        // 其他螢幕全螢幕（不含時鐘中心）不隱藏。
+        let two_screens = [(0.0, 0.0, 3440.0, 1440.0), (3440.0, 0.0, 1920.0, 1080.0)];
+        assert!(!other_app_fullscreen_covers(
+            &[(2124, 0, 1.0, (3440.0, 0.0, 1920.0, 1080.0))],
+            own_pid,
+            center,
+            &two_screens,
+        ));
+        // 透明視窗不觸發。
+        assert!(!other_app_fullscreen_covers(
+            &[(2124, 0, 0.0, (0.0, 0.0, 3440.0, 1440.0))],
+            own_pid,
+            center,
+            &screens,
+        ));
     }
 
     #[cfg(not(target_os = "windows"))]

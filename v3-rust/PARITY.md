@@ -329,6 +329,22 @@ Extensions/Weather/{MSN,OpenMeteo,Wttr} / WeatherFX；436 檔、129 個 .cs、59
   app 點選不一定啟動）。新版 CGWindowList 實測 layer=0 且為
   一般視窗最上層；SSH 合成點擊（CGEventPost）無效（權限），
   實際點選浮起待使用者實測。Windows 點選自然浮起，不變。
+- 全螢幕不遮蓋（2026-12-22）：使用者回報 macOS 版蓋住全螢幕
+  播放的影片（pin=true、top_most=false）。先移除 collection
+  behavior 的 FullScreenAuxiliary(1<<8)，使用者實測仍蓋住
+  Brave/YouTube 全螢幕——CanJoinAllSpaces 本身即跟進全螢幕
+  Space，單靠 collection behavior 無法「跟隨一般 Space 但
+  不進全螢幕 Space」（移除 CanJoinAllSpaces 則切換桌面 Space
+  時鐘不跟隨，取捨較大）。修正：保留
+  CanJoinAllSpaces/Stationary/IgnoresCycle（不含
+  FullScreenAuxiliary），另於 50ms 輪詢內節流 200ms 以
+  CGWindowList 偵測其他 app 的 layer 0、bounds 等於螢幕
+  frame 且包含時鐘中心的全螢幕視窗，期間主視窗 orderOut、
+  退出後連續 2 次未偵測才 orderFrontRegardless 恢復（避開
+  退出動畫中途）。最大化視窗（visibleFrame）、Dock（layer
+  20）、其他螢幕全螢幕、自家視窗皆不誤判，判定函式有單元
+  測試（以實測 CGWindowList 值校準）。實際全螢幕播放待
+  使用者實測。
 - 字型範圍與預覽：自訂字型只套用時鐘資訊文字（日期、氣溫/
   高低溫/預報列、地點、天氣狀況/濕度/風速，含 DualClock
   城市名/溫度、Analog 日期/時鐘名稱；htchome-ui `info_font`，
