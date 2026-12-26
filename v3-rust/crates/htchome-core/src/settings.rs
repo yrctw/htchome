@@ -492,6 +492,78 @@ pub fn restore_window_origin(
     None
 }
 
+/// 位置守衛的目標 origin：macOS 睡眠喚醒/螢幕重接時系統會
+/// 自行搬移視窗（2026-12-26 使用者回報：喚醒後時鐘由
+/// left=1390,top=36 被搬到 Y=390，設定檔未被覆寫），守衛在
+/// 螢幕組態穩定後把視窗移回此目標。
+///
+/// 與 [`restore_window_origin`] 的差異：不夾回螢幕內——使用者
+/// 刻意把視窗放成部分超出邊緣時，守衛不得每輪拉回。僅當
+/// 目標與螢幕完全無交集（解析度縮小、螢幕永久移除）才夾回
+/// 螢幕內或置中主螢幕，避免視窗留在看不見的位置無限等待。
+/// uuid 暫時改變（喚醒/重接時螢幕身分未定）時退回絕對
+/// left/top，只要仍與任一螢幕相交即原樣採用。
+/// 從未保存位置（left/top 為 -100 sentinel 且無 uuid）回 None。
+pub fn guard_window_origin(
+    common: &CommonSettings,
+    displays: &[DisplayRect],
+    window_width: f64,
+    window_height: f64,
+) -> Option<(f64, f64)> {
+    if displays.is_empty() {
+        return None;
+    }
+    let intersects = |d: &DisplayRect, x: f64, y: f64| {
+        x < d.left + d.width
+            && x + window_width > d.left
+            && y < d.top + d.height
+            && y + window_height > d.top
+    };
+    if !common.monitor_uuid.is_empty() {
+        if let Some(d) = displays.iter().find(|d| d.uuid == common.monitor_uuid) {
+            let rel_x = common.monitor_rel_left.unwrap_or(common.left - d.left);
+            let rel_y = common.monitor_rel_top.unwrap_or(common.top - d.top);
+            let (x, y) = (d.left + rel_x, d.top + rel_y);
+            if intersects(d, x, y) {
+                return Some((x, y));
+            }
+            // 解析度縮小到目標完全落在螢幕外：逐軸夾回，
+            // 仍與螢幕相交的軸保留原值（部分超出不拉回）。
+            let clamped_x = if x < d.left + d.width && x + window_width > d.left {
+                x
+            } else if window_width <= d.width {
+                x.clamp(d.left, d.left + d.width - window_width)
+            } else {
+                d.left
+            };
+            let clamped_y = if y < d.top + d.height && y + window_height > d.top {
+                y
+            } else if window_height <= d.height {
+                y.clamp(d.top, d.top + d.height - window_height)
+            } else {
+                d.top
+            };
+            return Some((clamped_x, clamped_y));
+        }
+    }
+    if common.left != -100.0 && common.top != -100.0 {
+        if displays
+            .iter()
+            .any(|d| intersects(d, common.left, common.top))
+        {
+            return Some((common.left, common.top));
+        }
+        // 保存螢幕已移除且絕對座標不在任何螢幕：置中主螢幕，
+        // 不無限等待原螢幕回來（使用者拖曳後即以新位置保存）。
+        let d = &displays[0];
+        return Some((
+            d.left + (d.width - window_width) / 2.0,
+            d.top + (d.height - window_height) / 2.0,
+        ));
+    }
+    None
+}
+
 /// 依視窗中心找出所在螢幕索引（保存位置時記錄螢幕用）；
 /// 中心不在任何螢幕時退回包含左上角者。
 pub fn display_index_for_window(
@@ -768,6 +840,113 @@ mod monitor_restore_tests {
         assert_eq!(index, 1);
         assert_eq!(x, 1920.0 + 2560.0 - 840.0);
         assert_eq!(y, 1440.0 - 333.0);
+    }
+
+    #[test]
+    fn guard_origin_preserves_exact_saved_position() {
+        // 使用者實測值：HyperGlassWide 75%（624x265）於
+        // 3440x1440 螢幕 left=1390, top=36；喚醒後被系統搬到
+        // Y=390，守衛目標必須是原保存位置。
+        let displays = vec![DisplayRect {
+            uuid: "main".into(),
+            left: 0.0,
+            top: 0.0,
+            width: 3440.0,
+            height: 1440.0,
+        }];
+        let common = CommonSettings {
+            left: 1390.0,
+            top: 36.0,
+            monitor_uuid: "main".into(),
+            monitor_rel_left: Some(1390.0),
+            monitor_rel_top: Some(36.0),
+            ..CommonSettings::default()
+        };
+        assert_eq!(
+            guard_window_origin(&common, &displays, 624.0, 265.0),
+            Some((1390.0, 36.0))
+        );
+        // 部分超出右/下邊緣的刻意放置不夾回。
+        let mut partial = common.clone();
+        partial.monitor_rel_left = Some(3200.0);
+        partial.monitor_rel_top = Some(1300.0);
+        assert_eq!(
+            guard_window_origin(&partial, &displays, 624.0, 265.0),
+            Some((3200.0, 1300.0))
+        );
+    }
+
+    #[test]
+    fn guard_origin_uuid_change_falls_back_to_absolute() {
+        // 喚醒/重接時 uuid 暫時改變：絕對座標仍在螢幕內即採用，
+        // 不直接置中。
+        let common = CommonSettings {
+            left: 2100.0,
+            top: 100.0,
+            monitor_uuid: "temporarily-different".into(),
+            monitor_rel_left: Some(180.0),
+            monitor_rel_top: Some(100.0),
+            ..CommonSettings::default()
+        };
+        assert_eq!(
+            guard_window_origin(&common, &displays(), 840.0, 333.0),
+            Some((2100.0, 100.0))
+        );
+    }
+
+    #[test]
+    fn guard_origin_removed_display_centers_primary() {
+        // 螢幕永久移除且絕對座標不在任何螢幕：置中主螢幕。
+        let common = CommonSettings {
+            left: 9000.0,
+            top: 100.0,
+            monitor_uuid: "removed".into(),
+            monitor_rel_left: Some(180.0),
+            monitor_rel_top: Some(100.0),
+            ..CommonSettings::default()
+        };
+        assert_eq!(
+            guard_window_origin(&common, &displays(), 400.0, 300.0),
+            Some(((1920.0 - 400.0) / 2.0, (1080.0 - 300.0) / 2.0))
+        );
+    }
+
+    #[test]
+    fn guard_origin_clamps_only_when_fully_off_display() {
+        // 解析度縮小到目標完全落在螢幕外才夾回。
+        let common = CommonSettings {
+            monitor_uuid: "secondary".into(),
+            monitor_rel_left: Some(2400.0),
+            monitor_rel_top: Some(1300.0),
+            ..CommonSettings::default()
+        };
+        // 840 寬視窗 rel 2400 與 2560 寬螢幕仍相交（部分超出）→ 原樣。
+        assert_eq!(
+            guard_window_origin(&common, &displays(), 840.0, 333.0),
+            Some((1920.0 + 2400.0, 1300.0))
+        );
+        // rel 超出螢幕寬度、完全無交集 → 夾回螢幕內。
+        let mut off = common.clone();
+        off.monitor_rel_left = Some(2600.0);
+        assert_eq!(
+            guard_window_origin(&off, &displays(), 840.0, 333.0),
+            Some((1920.0 + 2560.0 - 840.0, 1300.0))
+        );
+    }
+
+    #[test]
+    fn guard_origin_none_when_never_saved_or_no_displays() {
+        let common = CommonSettings::default();
+        assert_eq!(
+            guard_window_origin(&common, &displays(), 400.0, 300.0),
+            None
+        );
+        let saved = CommonSettings {
+            left: 100.0,
+            top: 100.0,
+            ..CommonSettings::default()
+        };
+        assert_eq!(guard_window_origin(&saved, &[], 400.0, 300.0), None);
     }
 
     #[test]

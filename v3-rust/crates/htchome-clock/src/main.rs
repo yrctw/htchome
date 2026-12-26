@@ -36,7 +36,7 @@ use gpui_platform::application;
 use htchome_core::providers::provider_by_name;
 use htchome_core::settings::{
     ClockSettings, ClockStyle, DisplayRect, clamp_scale, display_index_for_window,
-    display_location_name, restore_window_origin,
+    display_location_name, guard_window_origin, restore_window_origin,
 };
 use htchome_core::weather::{LocationData, WeatherData};
 use htchome_ui::{Assets, embedded_fonts};
@@ -904,16 +904,9 @@ impl Render for FlipClockView {
     }
 }
 
-/// 拖曳結束/關閉時記憶位置（原版 WindowMouseLeftButtonUp 存 Left/Top）。
-pub(crate) fn save_window_position(shared: &Entity<SharedState>, window: &Window, cx: &mut App) {
-    let bounds = window.bounds();
-    let origin = bounds.origin;
-    // 一併記錄所在螢幕（穩定 uuid + 螢幕內相對偏移），供下次啟動
-    // 還原到同一螢幕；只存絕對座標時 GPUI Windows 開窗預設主螢幕，
-    // bounds 中心不在主螢幕會被改用主螢幕 default_bounds（見
-    // htchome_core::settings::restore_window_origin 說明）。
-    let displays = cx.displays();
-    let rects: Vec<DisplayRect> = displays
+/// GPUI 螢幕清單 → 平台無關矩形（uuid + 邏輯座標）。
+fn display_rects(displays: &[std::rc::Rc<dyn gpui::PlatformDisplay>]) -> Vec<DisplayRect> {
+    displays
         .iter()
         .map(|display| {
             let b = display.bounds();
@@ -928,7 +921,19 @@ pub(crate) fn save_window_position(shared: &Entity<SharedState>, window: &Window
                 height: b.size.height.as_f32() as f64,
             }
         })
-        .collect();
+        .collect()
+}
+
+/// 拖曳結束/關閉時記憶位置（原版 WindowMouseLeftButtonUp 存 Left/Top）。
+pub(crate) fn save_window_position(shared: &Entity<SharedState>, window: &Window, cx: &mut App) {
+    let bounds = window.bounds();
+    let origin = bounds.origin;
+    // 一併記錄所在螢幕（穩定 uuid + 螢幕內相對偏移），供下次啟動
+    // 還原到同一螢幕；只存絕對座標時 GPUI Windows 開窗預設主螢幕，
+    // bounds 中心不在主螢幕會被改用主螢幕 default_bounds（見
+    // htchome_core::settings::restore_window_origin 說明）。
+    let displays = cx.displays();
+    let rects = display_rects(&displays);
     let monitor = display_index_for_window(
         &rects,
         origin.x.as_f32() as f64,
@@ -964,22 +969,7 @@ fn main_window_bounds(
 ) -> (Bounds<gpui::Pixels>, Option<gpui::DisplayId>) {
     let window_size = style_window_size(settings);
     let displays = cx.displays();
-    let rects: Vec<DisplayRect> = displays
-        .iter()
-        .map(|display| {
-            let b = display.bounds();
-            DisplayRect {
-                uuid: display
-                    .uuid()
-                    .map(|uuid| uuid.to_string())
-                    .unwrap_or_default(),
-                left: b.origin.x.as_f32() as f64,
-                top: b.origin.y.as_f32() as f64,
-                width: b.size.width.as_f32() as f64,
-                height: b.size.height.as_f32() as f64,
-            }
-        })
-        .collect();
+    let rects = display_rects(&displays);
     if let Some((index, x, y)) = restore_window_origin(
         &settings.common,
         &rects,
@@ -1068,21 +1058,52 @@ pub fn open_main_window(shared: &Entity<SharedState>, cx: &mut App) {
                     state.main_window = Some(any_handle);
                 });
                 // 滑鼠互動範圍限底版+預報列：macOS 以 50ms
-                // 輪詢游標位置動態切換 ignoresMouseEvents
-                // （Windows 走 WM_NCHITTEST，無需輪詢；
+                // 輪詢游標位置動態切換 ignoresMouseEvents，並以
+                // 位置守衛把睡眠喚醒/螢幕重接後被系統搬移的
+                // 視窗移回保存位置（Windows 走 WM_NCHITTEST，
                 // update_click_through 在 Windows 為 no-op）。
                 // 視窗關閉後 update 失敗即結束迴圈。
                 let shared_poll = shared.clone();
                 cx.spawn(async move |cx| {
+                    let mut tick: u64 = 0;
+                    let mut desired_origin: Option<(f64, f64)> = None;
+                    let mut first_origin: Option<(f64, f64)> = None;
                     loop {
                         cx.background_executor()
                             .timer(Duration::from_millis(50))
                             .await;
+                        tick += 1;
+                        // 守衛目標每 200ms 重算（螢幕列舉含 uuid
+                        // 建立，不必每輪做；拖曳保存後 200ms 內
+                        // 更新，守衛偏離計時 400ms，不會誤拉回）。
+                        let recompute = tick % 4 == 1;
                         let alive = cx.update(|cx| {
                             let settings = shared_poll.read(cx).settings.clone();
                             any_handle
-                                .update(cx, |_, window, _| {
-                                    crate::platform::update_click_through(window, &settings);
+                                .update(cx, |_, window, cx| {
+                                    if recompute {
+                                        let bounds = window.bounds();
+                                        if first_origin.is_none() {
+                                            first_origin = Some((
+                                                bounds.origin.x.as_f32() as f64,
+                                                bounds.origin.y.as_f32() as f64,
+                                            ));
+                                        }
+                                        // 從未保存位置時以開窗位置
+                                        // （置中）為守衛目標。
+                                        desired_origin = guard_window_origin(
+                                            &settings.common,
+                                            &display_rects(&cx.displays()),
+                                            bounds.size.width.as_f32() as f64,
+                                            bounds.size.height.as_f32() as f64,
+                                        )
+                                        .or(first_origin);
+                                    }
+                                    crate::platform::update_click_through(
+                                        window,
+                                        &settings,
+                                        desired_origin,
+                                    );
                                 })
                                 .is_ok()
                         });

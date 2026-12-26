@@ -588,6 +588,83 @@ pub fn other_app_fullscreen_covers(
     })
 }
 
+/// 螢幕組態簽名：各螢幕 frame（四捨五入至整數 pt）清單。
+/// 睡眠喚醒/螢幕重接期間組態會連續變化，簽名改變即視為
+/// 組態未穩定。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub type ScreenSignature = Vec<(i64, i64, i64, i64)>;
+
+/// 位置守衛決策狀態機（macOS）：睡眠喚醒/螢幕重接時系統會
+/// 自行搬移視窗（2026-12-26 使用者回報：喚醒後時鐘由
+/// top=36 被搬到 Y=390，設定檔保存位置未被覆寫），且 GPUI
+/// 不處理螢幕組態變更通知。守衛在既有 50ms 輪詢中比對
+/// 視窗實際 origin 與保存位置（htchome_core 的
+/// guard_window_origin），組態穩定後移回。
+///
+/// 規則：
+/// - 螢幕組態簽名改變 → 重設計時，組態穩定滿 800ms 前不動作
+///   （重接期間解析度/鏡像/排列連續變化，避免追著暫時組態跑）。
+/// - 滑鼠按鍵按下中（使用者拖曳）→ 不動作並重設偏離計時；
+///   拖曳結束 mouse-up 即保存新位置，目標隨之更新，不會拉回。
+/// - 偏離保存位置超過 1pt 且持續滿 400ms（喚醒後組態與睡前
+///   相同、簽名未變的情況靠此計時）→ 移回保存位置。
+///
+/// 外部視窗管理工具搬移時鐘也會被守衛移回：位置以 app 保存
+/// 值為準（Pin 語意延伸），文件已註明。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Default)]
+pub struct PositionGuard {
+    signature: Option<ScreenSignature>,
+    signature_stable_since_ms: u64,
+    deviating_since_ms: Option<u64>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl PositionGuard {
+    pub const fn new() -> Self {
+        Self {
+            signature: None,
+            signature_stable_since_ms: 0,
+            deviating_since_ms: None,
+        }
+    }
+
+    /// 每輪輪詢呼叫；回傳 Some(desired) 表示應立即把視窗
+    /// origin 移回 desired（CG 座標，左上原點）。
+    pub fn update(
+        &mut self,
+        now_ms: u64,
+        signature: ScreenSignature,
+        current: (f64, f64),
+        desired: (f64, f64),
+        buttons_pressed: bool,
+    ) -> Option<(f64, f64)> {
+        if self.signature.as_ref() != Some(&signature) {
+            self.signature = Some(signature);
+            self.signature_stable_since_ms = now_ms;
+            self.deviating_since_ms = None;
+            return None;
+        }
+        if buttons_pressed {
+            self.deviating_since_ms = None;
+            return None;
+        }
+        let deviated = (current.0 - desired.0).abs() > 1.0 || (current.1 - desired.1).abs() > 1.0;
+        if !deviated {
+            self.deviating_since_ms = None;
+            return None;
+        }
+        let since = *self.deviating_since_ms.get_or_insert(now_ms);
+        if now_ms.saturating_sub(self.signature_stable_since_ms) >= 800
+            && now_ms.saturating_sub(since) >= 400
+        {
+            self.deviating_since_ms = None;
+            return Some(desired);
+        }
+        None
+    }
+}
+
 /// 點選主視窗時啟動 app 並把視窗帶到最前面（同層級視窗之首）。
 /// Accessory（隱藏 Dock）app 點選視窗時系統不一定啟動 app，
 /// 故主動 activate + makeKeyAndOrderFront；TopMost 時 level=3
@@ -708,16 +785,27 @@ pub fn hit_rects_for(settings: &ClockSettings) -> (Vec<crate::styles::HitRect>, 
 /// 滑鼠互動範圍限底版+預報列、透明空白 click-through：
 /// macOS 以輪詢游標位置動態切換 NSWindow
 /// ignoresMouseEvents（游標在矩形外且無按鍵按下時
-/// 穿透到桌面圖示；按鍵按下中不穿透，避免拖曳中斷）。
+/// 穿透到桌面圖示；按鍵按下中不穿透，避免拖曳中斷），
+/// 並以位置守衛把睡眠喚醒/螢幕重接後被系統搬移的視窗
+/// 移回保存位置 `desired_origin`（CG 座標；None 不守衛）。
 /// Windows 由 subclass WM_NCHITTEST 回 HTTRANSPARENT
 /// 處理（見 windows 模組），此處 no-op。
 #[cfg(target_os = "macos")]
-pub fn update_click_through(window: &Window, settings: &ClockSettings) {
-    macos::update_click_through(window, settings);
+pub fn update_click_through(
+    window: &Window,
+    settings: &ClockSettings,
+    desired_origin: Option<(f64, f64)>,
+) {
+    macos::update_click_through(window, settings, desired_origin);
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn update_click_through(_window: &Window, _settings: &ClockSettings) {}
+pub fn update_click_through(
+    _window: &Window,
+    _settings: &ClockSettings,
+    _desired_origin: Option<(f64, f64)>,
+) {
+}
 
 /// 開始拖曳主視窗（左鍵按下且未 Pin 時呼叫）。
 /// macOS 走 GPUI 實作；Windows GPUI 未實作，改 Win32 訊息（見 windows 模組）。
@@ -1084,8 +1172,9 @@ mod macos {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     use super::{
-        DemoKind, RectF, TrayCommand, WindowSummary, effective_opacity, find_sibling_widgets,
-        other_app_fullscreen_covers, push_tray_command, style_has_weather, window_level,
+        DemoKind, PositionGuard, RectF, ScreenSignature, TrayCommand, WindowSummary,
+        effective_opacity, find_sibling_widgets, other_app_fullscreen_covers, push_tray_command,
+        style_has_weather, window_level,
     };
     use crate::menu::{ContextMenuCommand, push_context_command};
 
@@ -1315,6 +1404,87 @@ mod macos {
         static FULLSCREEN_CLEAR_STREAK: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     }
 
+    /// 所有螢幕 frame（AppKit 座標，左下原點；第一台為主螢幕）。
+    /// SAFETY: 呼叫端須在主執行緒。
+    unsafe fn screen_frames() -> Vec<objc2_foundation::NSRect> {
+        unsafe {
+            let screens_array: *mut AnyObject = msg_send![class!(NSScreen), screens];
+            let count: usize = msg_send![screens_array, count];
+            let mut frames: Vec<objc2_foundation::NSRect> = Vec::new();
+            for i in 0..count {
+                let screen: *mut AnyObject = msg_send![screens_array, objectAtIndex: i];
+                let screen_frame: objc2_foundation::NSRect = msg_send![screen, frame];
+                frames.push(screen_frame);
+            }
+            frames
+        }
+    }
+
+    // 位置守衛狀態（主執行緒 thread_local）與單調時鐘起點。
+    thread_local! {
+        static POSITION_GUARD: std::cell::RefCell<PositionGuard> =
+            const { std::cell::RefCell::new(PositionGuard::new()) };
+        static POSITION_GUARD_EPOCH: std::cell::Cell<Option<std::time::Instant>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// 睡眠喚醒/螢幕重接後把被系統搬移的主視窗移回保存位置
+    /// （決策規則見 super::PositionGuard）。desired 為 CG 座標
+    /// （左上原點）；全螢幕隱藏期間亦執行，恢復顯示時已在原位。
+    fn update_position_guard(ns_window: *mut AnyObject, desired: Option<(f64, f64)>) {
+        let Some(desired) = desired else {
+            return;
+        };
+        let now_ms = POSITION_GUARD_EPOCH.with(|epoch| {
+            let start = epoch.get().unwrap_or_else(|| {
+                let now = std::time::Instant::now();
+                epoch.set(Some(now));
+                now
+            });
+            start.elapsed().as_millis() as u64
+        });
+        // SAFETY: 主執行緒 AppKit 呼叫；ns_window 有效。
+        let (signature, current, frame, main_height, buttons_pressed) = unsafe {
+            let frame: objc2_foundation::NSRect = msg_send![ns_window, frame];
+            let frames = screen_frames();
+            let main_height = frames.first().map_or(0.0, |f| f.size.height);
+            let signature: ScreenSignature = frames
+                .iter()
+                .map(|f| {
+                    (
+                        f.origin.x.round() as i64,
+                        f.origin.y.round() as i64,
+                        f.size.width.round() as i64,
+                        f.size.height.round() as i64,
+                    )
+                })
+                .collect();
+            // AppKit 左下原點 → CG 左上原點。
+            let current = (
+                frame.origin.x,
+                main_height - (frame.origin.y + frame.size.height),
+            );
+            let buttons: usize = msg_send![class!(NSEvent), pressedMouseButtons];
+            (signature, current, frame, main_height, buttons != 0)
+        };
+        if main_height <= 0.0 {
+            return;
+        }
+        let action = POSITION_GUARD.with(|guard| {
+            guard
+                .borrow_mut()
+                .update(now_ms, signature, current, desired, buttons_pressed)
+        });
+        if let Some((x, y)) = action {
+            // CG 左上原點 → AppKit 左下原點 origin。
+            let origin = objc2_foundation::NSPoint::new(x, main_height - y - frame.size.height);
+            // SAFETY: 主執行緒；setFrameOrigin: 為 NSWindow 公開 API。
+            unsafe {
+                let _: () = msg_send![ns_window, setFrameOrigin: origin];
+            }
+        }
+    }
+
     /// 其他 app 全螢幕覆蓋時鐘螢幕期間 orderOut 主視窗，退出後
     /// orderFrontRegardless 恢復（位置不變；計時/天氣更新不受
     /// 影響，GPUI 迴圈照常）。回傳 true 表示目前隱藏中，
@@ -1334,14 +1504,7 @@ mod macos {
         // SAFETY: 主執行緒 AppKit 呼叫；ns_window 有效。
         let (clock_center, screens) = unsafe {
             let frame: objc2_foundation::NSRect = msg_send![ns_window, frame];
-            let screens_array: *mut AnyObject = msg_send![class!(NSScreen), screens];
-            let count: usize = msg_send![screens_array, count];
-            let mut frames: Vec<objc2_foundation::NSRect> = Vec::new();
-            for i in 0..count {
-                let screen: *mut AnyObject = msg_send![screens_array, objectAtIndex: i];
-                let screen_frame: objc2_foundation::NSRect = msg_send![screen, frame];
-                frames.push(screen_frame);
-            }
+            let frames = screen_frames();
             // AppKit 座標左下原點（主螢幕 origin 0,0），CG 座標
             // 左上原點：cg_y = 主螢幕高 - (y + height)。
             let main_height = frames.first().map_or(0.0, |f| f.size.height);
@@ -1506,13 +1669,19 @@ mod macos {
         }
     }
 
-    pub fn update_click_through(window: &Window, settings: &ClockSettings) {
+    pub fn update_click_through(
+        window: &Window,
+        settings: &ClockSettings,
+        desired_origin: Option<(f64, f64)>,
+    ) {
         if MainThreadMarker::new().is_none() {
             return;
         }
         let Some(ns_window) = ns_window(window) else {
             return;
         };
+        // 睡眠喚醒/螢幕重接後移回保存位置（見 PositionGuard）。
+        update_position_guard(ns_window, desired_origin);
         // 其他 app 全螢幕期間隱藏主視窗（CanJoinAllSpaces 會跟進
         // 全螢幕 Space，見 super::collection_behavior 說明）。
         if update_fullscreen_visibility(ns_window) {
@@ -2137,6 +2306,126 @@ mod tests {
             center,
             &screens,
         ));
+    }
+
+    #[test]
+    fn position_guard_restores_after_wake_same_configuration() {
+        // 使用者實測：保存 (1390,36)，喚醒後視窗被搬到
+        // (1390,390)，螢幕組態與睡前相同（簽名未變）。
+        let signature = vec![(0, 0, 3440, 1440)];
+        let desired = (1390.0, 36.0);
+        let moved = (1390.0, 390.0);
+        let mut guard = PositionGuard::new();
+        // 啟動後組態穩定、位置正確：不動作。
+        assert_eq!(
+            guard.update(0, signature.clone(), desired, desired, false),
+            None
+        );
+        assert_eq!(
+            guard.update(10_000, signature.clone(), desired, desired, false),
+            None
+        );
+        // 喚醒後偏離：持續滿 400ms 才移回（避開喚醒動畫）。
+        assert_eq!(
+            guard.update(20_000, signature.clone(), moved, desired, false),
+            None
+        );
+        assert_eq!(
+            guard.update(20_399, signature.clone(), moved, desired, false),
+            None
+        );
+        assert_eq!(
+            guard.update(20_400, signature.clone(), moved, desired, false),
+            Some(desired)
+        );
+        // 移回後位置正確：不再動作。
+        assert_eq!(
+            guard.update(20_450, signature.clone(), desired, desired, false),
+            None
+        );
+    }
+
+    #[test]
+    fn position_guard_waits_for_configuration_to_settle() {
+        // 螢幕重接：組態連續變化（暫時解析度→最終組態），
+        // 穩定滿 800ms 前不追著暫時組態搬移。
+        let desired = (1390.0, 36.0);
+        let moved = (700.0, 390.0);
+        let mut guard = PositionGuard::new();
+        assert_eq!(
+            guard.update(0, vec![(0, 0, 3440, 1440)], desired, desired, false),
+            None
+        );
+        // 重接中暫時組態（簽名改變）：不動作。
+        assert_eq!(
+            guard.update(10_000, vec![(0, 0, 1920, 1080)], moved, desired, false),
+            None
+        );
+        assert_eq!(
+            guard.update(10_500, vec![(0, 0, 1920, 1080)], moved, desired, false),
+            None
+        );
+        // 回到最終組態（簽名再變）：重新計時。
+        assert_eq!(
+            guard.update(11_000, vec![(0, 0, 3440, 1440)], moved, desired, false),
+            None
+        );
+        assert_eq!(
+            guard.update(11_050, vec![(0, 0, 3440, 1440)], moved, desired, false),
+            None
+        );
+        assert_eq!(
+            guard.update(11_799, vec![(0, 0, 3440, 1440)], moved, desired, false),
+            None
+        );
+        assert_eq!(
+            guard.update(11_800, vec![(0, 0, 3440, 1440)], moved, desired, false),
+            Some(desired)
+        );
+    }
+
+    #[test]
+    fn position_guard_never_fights_user_drag() {
+        // 使用者拖曳中（按鍵按下）偏離再久也不拉回；放開後
+        // mouse-up 已保存新位置，目標更新為新位置即無偏離。
+        let signature = vec![(0, 0, 3440, 1440)];
+        let mut guard = PositionGuard::new();
+        assert_eq!(
+            guard.update(0, signature.clone(), (1390.0, 36.0), (1390.0, 36.0), false),
+            None
+        );
+        for now in [10_000, 11_000, 12_000] {
+            assert_eq!(
+                guard.update(now, signature.clone(), (500.0, 500.0), (1390.0, 36.0), true),
+                None
+            );
+        }
+        // 放開且新位置已保存：不動作。
+        assert_eq!(
+            guard.update(
+                12_050,
+                signature.clone(),
+                (500.0, 500.0),
+                (500.0, 500.0),
+                false
+            ),
+            None
+        );
+        // 1pt 內誤差視為未偏離。
+        assert_eq!(
+            guard.update(
+                20_000,
+                signature.clone(),
+                (500.5, 499.5),
+                (500.0, 500.0),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            guard.update(21_000, signature, (500.5, 499.5), (500.0, 500.0), false),
+            None
+        );
     }
 
     #[cfg(not(target_os = "windows"))]
